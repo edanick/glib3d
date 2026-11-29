@@ -1,0 +1,179 @@
+mod export glib3d;
+
+// entity.sr -- Entity3D: a placed thing in the world (SPEC S9).
+//
+// Glib3d's own base class, NOT glib's GameObject: bundles cannot subclass
+// each other's classes, so a game keeps its own gameplay object and pushes
+// its position/yaw into an Entity3D each frame (the "bridge in consumer
+// code" of SPEC S14.5). update() is therefore a no-op hook the consumer may
+// ignore; draw(camera) queues the entity on the active Renderer3D (the one
+// between beginFrame and endFrame), so the SPEC's `entity.draw(camera)`
+// works without passing the renderer around.
+//
+// Transform order (column vectors): translate * rotateY(yaw) *
+// rotateX(pitch) * rotateZ(roll) * scale. Models face -z, so yaw 0 looks
+// down -z and positive yaw turns left (counter-clockwise seen from above).
+
+class Entity3D {
+    private string ename;
+    private double px;
+    private double py;
+    private double pz;
+    private double yawDeg;
+    private double pitchDeg;
+    private double rollDeg;
+    private double sc;
+    private Model3D mdl;
+    private bool shown;
+    private int tintCol;
+    private bool litFlag;
+    private int shadeMode;
+    private double outW;
+    private int outCol;
+    private Animator3D anm;
+
+    construct(string entityName, double x, double y, double z) {
+        this.ename = entityName;
+        this.px = 0.0;
+        this.py = 0.0;
+        this.pz = 0.0;
+        if (glib3dFinite(x)) { this.px = x; }
+        if (glib3dFinite(y)) { this.py = y; }
+        if (glib3dFinite(z)) { this.pz = z; }
+        this.yawDeg = 0.0;
+        this.pitchDeg = 0.0;
+        this.rollDeg = 0.0;
+        this.sc = 1.0;
+        this.mdl = null;
+        this.shown = true;
+        this.tintCol = 4294967295;
+        this.litFlag = true;
+        this.shadeMode = 1;
+        this.outW = 0.0;
+        this.outCol = 0;
+        this.anm = null;
+    }
+
+    public string name() { return this.ename; }
+    public double x() { return this.px; }
+    public double y() { return this.py; }
+    public double z() { return this.pz; }
+
+    public void setPosition(double x, double y, double z) {
+        if (glib3dFinite(x)) { this.px = x; }
+        if (glib3dFinite(y)) { this.py = y; }
+        if (glib3dFinite(z)) { this.pz = z; }
+    }
+
+    public void move(double deltaX, double deltaY, double deltaZ) {
+        this.setPosition(this.px + deltaX, this.py + deltaY, this.pz + deltaZ);
+    }
+
+    public double yaw() { return this.yawDeg; }
+    public void setYaw(double yawDegrees) {
+        if (glib3dFinite(yawDegrees)) { this.yawDeg = wrapDegrees(yawDegrees); }
+    }
+
+    public double pitch() { return this.pitchDeg; }
+    public void setPitch(double pitchDegrees) {
+        if (glib3dFinite(pitchDegrees)) { this.pitchDeg = wrapDegrees(pitchDegrees); }
+    }
+
+    public double roll() { return this.rollDeg; }
+    public void setRoll(double rollDegrees) {
+        if (glib3dFinite(rollDegrees)) { this.rollDeg = wrapDegrees(rollDegrees); }
+    }
+
+    public double scale() { return this.sc; }
+    public void setScale(double factor) {
+        if (glib3dFinite(factor) && factor > 0.0) { this.sc = factor; }
+    }
+
+    public void setModel(Model3D model) { this.mdl = model; }
+    public Model3D model() { return this.mdl; }
+
+    // Skinned models pose from this animator's palette (null = bind pose).
+    // The consumer calls animator.update(dt) itself; draw only reads it.
+    public void setAnimator(Animator3D animator) { this.anm = animator; }
+    public Animator3D animator() { return this.anm; }
+
+    public bool visible() { return this.shown; }
+    public void setVisible(bool isVisible) { this.shown = isVisible; }
+
+    // Multiplies the model tint; alpha below 255 draws translucent.
+    public void setTint(int red, int green, int blue, int alpha) { this.tintCol = glib3dPackColor(red, green, blue, alpha); }
+    public int tint() { return this.tintCol; }
+
+    // Lit (by the renderer's light) or flat/unlit.
+    public bool lit() { return this.litFlag; }
+    public void setLit(bool isLit) { this.litFlag = isLit; }
+
+    // Anime look: soft two-tone cel shading + rim light (characters), instead
+    // of the default smooth Lambert (scenery).
+    public void setCelShading(bool isCel) {
+        this.shadeMode = 1;
+        if (isCel) { this.shadeMode = 2; }
+    }
+
+    // Renderer shading mode: 0 unlit, 1 smooth, 2 cel (SHADE_*).
+    public int shading() {
+        if (!this.litFlag) { return 0; }
+        return this.shadeMode;
+    }
+
+    // Inverted-hull ink outline (metres; 0 = none) in an rgb colour.
+    public void setOutline(double width, int red, int green, int blue) {
+        if (!glib3dFinite(width) || width < 0.0) { width = 0.0; }
+        if (width > 0.1) { width = 0.1; }
+        this.outW = width;
+        this.outCol = glib3dPackColor(red, green, blue, 255);
+    }
+    public double outlineWidth() { return this.outW; }
+    public int outlineColor() { return this.outCol; }
+
+    // Unit vector the entity faces (yaw only): (-sin yaw, 0, -cos yaw).
+    public Vector3 forward() { return new Vector3(0.0 - sinDegrees(this.yawDeg), 0.0, 0.0 - cosDegrees(this.yawDeg)); }
+
+    public Vector3 position() { return new Vector3(this.px, this.py, this.pz); }
+
+    public Matrix4 modelMatrix() {
+        Matrix4 m = new Matrix4();
+        this.modelMatrixInto(m);
+        return m;
+    }
+
+    // modelMatrix() into an existing matrix (no allocation).
+    public void modelMatrixInto(Matrix4 m) {
+        if (m == null) { return; }
+        m.loadIdentity();
+        m.translate(this.px, this.py, this.pz);
+        if (this.yawDeg != 0.0) { m.rotateY(this.yawDeg); }
+        if (this.pitchDeg != 0.0) { m.rotateX(this.pitchDeg); }
+        if (this.rollDeg != 0.0) { m.rotateZ(this.rollDeg); }
+        if (this.sc != 1.0) { m.scale(this.sc, this.sc, this.sc); }
+    }
+
+    // Hook for consumers that drive entities generically; the base does nothing.
+    public void update(double deltaTime) { }
+
+    // Queue on the active renderer (no-op outside beginFrame/endFrame, when
+    // hidden, or without a model).
+    public void draw(Camera3D camera) {
+        Renderer3D r = glib3dActiveRenderer();
+        if (r == null || !this.shown || this.mdl == null) { return; }
+        r.drawEntity(this, camera);
+    }
+
+    public void destroy() {
+        this.mdl = null;
+        this.shown = false;
+    }
+}
+
+// Free-function readers: the safe way for library code (and consumers) to
+// read an entity's doubles into arithmetic (SPEC S16.1).
+double glib3dEntityX(Entity3D e) { return e.x(); }
+double glib3dEntityY(Entity3D e) { return e.y(); }
+double glib3dEntityZ(Entity3D e) { return e.z(); }
+double glib3dEntityYaw(Entity3D e) { return e.yaw(); }
+double glib3dEntityOutline(Entity3D e) { return e.outlineWidth(); }

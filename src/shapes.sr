@@ -1,0 +1,483 @@
+mod export glib3d;
+
+// shapes.sr -- the 16 shape factories (SPEC S9 shapes subsection). Every
+// factory returns a ready-to-draw Mesh3D; bad input returns an INVALID mesh
+// (valid() == false), never a crash.
+//
+// Winding (decided here, SPEC S9 "uniform across every shape"): every
+// triangle is counter-clockwise seen from OUTSIDE, so (b - a) x (c - a) is
+// the outward normal -- the flat normal Mesh3D derives for lighting. The
+// builder enforces it instead of trusting each hand-written face: solids are
+// convex (except the torus), so a triangle whose normal points back toward
+// the shape's centre is flipped; torus faces orient against the tube centre;
+// flat shapes orient toward +y. Pipelines draw with culling off, so a wrong
+// winding could only ever darken a face, but it cannot happen.
+//
+// Counts below 3 (rings below 2) are invalid; counts clamp to 256 to bound
+// memory. Dimensions must be positive and finite (capsule height may be 0).
+
+int GLIB3D_SHAPE_MAX_COUNT = 256;
+
+// Internal geometry accumulator (class-field arrays grow safely with push).
+class Glib3dShapeKit {
+    private double[] p;
+    private double[] t;
+    private int[] ix;
+
+    construct() {
+        this.p = [];
+        this.t = [];
+        this.ix = [];
+    }
+
+    public int vertex(double x, double y, double z, double u, double v) {
+        int at = this.p.length / 3;
+        this.p.push(x);
+        this.p.push(y);
+        this.p.push(z);
+        this.t.push(u);
+        this.t.push(v);
+        return at;
+    }
+
+    // Emit a,b,c so the face normal points away from (cx, cy, cz).
+    public void triOut(int a, int b, int c, double cx, double cy, double cz) {
+        double ax = this.p[a * 3];
+        double ay = this.p[a * 3 + 1];
+        double az = this.p[a * 3 + 2];
+        double e1x = this.p[b * 3] - ax;
+        double e1y = this.p[b * 3 + 1] - ay;
+        double e1z = this.p[b * 3 + 2] - az;
+        double e2x = this.p[c * 3] - ax;
+        double e2y = this.p[c * 3 + 1] - ay;
+        double e2z = this.p[c * 3 + 2] - az;
+        double nx = e1y * e2z - e1z * e2y;
+        double ny = e1z * e2x - e1x * e2z;
+        double nz = e1x * e2y - e1y * e2x;
+        double mx = (ax + this.p[b * 3] + this.p[c * 3]) / 3.0 - cx;
+        double my = (ay + this.p[b * 3 + 1] + this.p[c * 3 + 1]) / 3.0 - cy;
+        double mz = (az + this.p[b * 3 + 2] + this.p[c * 3 + 2]) / 3.0 - cz;
+        if (nx * mx + ny * my + nz * mz < 0.0) {
+            this.ix.push(a);
+            this.ix.push(c);
+            this.ix.push(b);
+            return;
+        }
+        this.ix.push(a);
+        this.ix.push(b);
+        this.ix.push(c);
+    }
+
+    public void quadOut(int a, int b, int c, int d, double cx, double cy, double cz) {
+        this.triOut(a, b, c, cx, cy, cz);
+        this.triOut(a, c, d, cx, cy, cz);
+    }
+
+    // Flat shapes: orient toward +y by pretending the centre is far below.
+    public void triUp(int a, int b, int c) { this.triOut(a, b, c, 0.0, -1000000.0, 0.0); }
+
+    public Mesh3D build() { return new Mesh3D(this.p, this.t, this.ix); }
+}
+
+Mesh3D glib3dInvalidMesh() { return new Mesh3D([], [], []); }
+
+bool glib3dDimOk(double v) {
+    if (!glib3dFinite(v)) { return false; }
+    return v > 0.0;
+}
+
+int glib3dCount(int n) {
+    if (n > GLIB3D_SHAPE_MAX_COUNT) { return GLIB3D_SHAPE_MAX_COUNT; }
+    return n;
+}
+
+// Add a flat regular-polygon cap at height y (centre + rim fan, radial uvs).
+void glib3dCap(Glib3dShapeKit k, double radius, double y, int sides, double phase, double cx, double cy, double cz) {
+    int hub = k.vertex(0.0, y, 0.0, 0.5, 0.5);
+    int first = -1;
+    int prev = -1;
+    for (int i = 0; i <= sides; i++) {
+        double a = phase + 360.0 * i / sides;
+        double c = cosDegrees(a);
+        double s = sinDegrees(a);
+        int v = k.vertex(radius * c, y, radius * s, 0.5 + 0.5 * c, 0.5 + 0.5 * s);
+        if (prev >= 0) { k.triOut(hub, prev, v, cx, cy, cz); }
+        if (first < 0) { first = v; }
+        prev = v;
+    }
+}
+
+// ---- flat family (XZ plane, facing +y) -------------------------------------
+
+public Mesh3D planeMesh(double width, double depth) {
+    if (!glib3dDimOk(width) || !glib3dDimOk(depth)) { return glib3dInvalidMesh(); }
+    Glib3dShapeKit k = new Glib3dShapeKit();
+    double hw = width / 2.0;
+    double hd = depth / 2.0;
+    int a = k.vertex(0.0 - hw, 0.0, 0.0 - hd, 0.0, 0.0);
+    int b = k.vertex(hw, 0.0, 0.0 - hd, 1.0, 0.0);
+    int c = k.vertex(hw, 0.0, hd, 1.0, 1.0);
+    int d = k.vertex(0.0 - hw, 0.0, hd, 0.0, 1.0);
+    k.triUp(a, b, c);
+    k.triUp(a, c, d);
+    return k.build();
+}
+
+public Mesh3D squarePlaneMesh(double size) { return planeMesh(size, size); }
+
+public Mesh3D polygonPlaneMesh(double radius, int sideCount) {
+    if (!glib3dDimOk(radius) || sideCount < 3) { return glib3dInvalidMesh(); }
+    int n = glib3dCount(sideCount);
+    Glib3dShapeKit k = new Glib3dShapeKit();
+    int hub = k.vertex(0.0, 0.0, 0.0, 0.5, 0.5);
+    int prev = -1;
+    for (int i = 0; i <= n; i++) {
+        double a = 90.0 + 360.0 * i / n;
+        double c = cosDegrees(a);
+        double s = sinDegrees(a);
+        int v = k.vertex(radius * c, 0.0, radius * s, 0.5 + 0.5 * c, 0.5 + 0.5 * s);
+        if (prev >= 0) { k.triUp(hub, prev, v); }
+        prev = v;
+    }
+    return k.build();
+}
+
+public Mesh3D discMesh(double radius, int segmentCount) {
+    if (segmentCount < 3) { return glib3dInvalidMesh(); }
+    return polygonPlaneMesh(radius, segmentCount);
+}
+
+// ---- solid family ---------------------------------------------------------
+
+public Mesh3D boxMesh(double width, double height, double depth) {
+    if (!glib3dDimOk(width) || !glib3dDimOk(height) || !glib3dDimOk(depth)) { return glib3dInvalidMesh(); }
+    Glib3dShapeKit k = new Glib3dShapeKit();
+    double x = width / 2.0;
+    double y = height / 2.0;
+    double z = depth / 2.0;
+    double[] sx = [-1.0, 1.0, 1.0, -1.0];
+    double[] sy = [1.0, 1.0, -1.0, -1.0];
+    // six faces, each its own 4 vertices so its uvs run 0..1
+    for (int f = 0; f < 6; f++) {
+        int[] q = new int[4];
+        for (int i = 0; i < 4; i++) {
+            double px = 0.0;
+            double py = 0.0;
+            double pz = 0.0;
+            if (f == 0) { px = sx[i] * x; py = sy[i] * y; pz = z; }
+            if (f == 1) { px = 0.0 - sx[i] * x; py = sy[i] * y; pz = 0.0 - z; }
+            if (f == 2) { px = x; py = sy[i] * y; pz = 0.0 - sx[i] * z; }
+            if (f == 3) { px = 0.0 - x; py = sy[i] * y; pz = sx[i] * z; }
+            if (f == 4) { px = sx[i] * x; py = y; pz = 0.0 - sy[i] * z; }
+            if (f == 5) { px = sx[i] * x; py = 0.0 - y; pz = sy[i] * z; }
+            double u = (sx[i] + 1.0) / 2.0;
+            double v = (1.0 - sy[i]) / 2.0;
+            q[i] = k.vertex(px, py, pz, u, v);
+        }
+        k.quadOut(q[0], q[1], q[2], q[3], 0.0, 0.0, 0.0);
+    }
+    return k.build();
+}
+
+public Mesh3D cubeMesh(double size) { return boxMesh(size, size, size); }
+
+public Mesh3D sphereMesh(double radius, int segmentCount, int ringCount) {
+    if (!glib3dDimOk(radius) || segmentCount < 3 || ringCount < 2) { return glib3dInvalidMesh(); }
+    int segs = glib3dCount(segmentCount);
+    int rings = glib3dCount(ringCount);
+    Glib3dShapeKit k = new Glib3dShapeKit();
+    int stride = segs + 1;
+    for (int r = 0; r <= rings; r++) {
+        double polar = 180.0 * r / rings;
+        double y = radius * cosDegrees(polar);
+        double ring = radius * sinDegrees(polar);
+        for (int s = 0; s <= segs; s++) {
+            double az = 360.0 * s / segs;
+            double u = s;
+            double v = r;
+            k.vertex(ring * cosDegrees(az), y, ring * sinDegrees(az), u / segs, v / rings);
+        }
+    }
+    for (int r = 0; r < rings; r++) {
+        for (int s = 0; s < segs; s++) {
+            int a = r * stride + s;
+            int b = a + 1;
+            int c = a + stride + 1;
+            int d = a + stride;
+            if (r > 0) { k.triOut(a, b, c, 0.0, 0.0, 0.0); }
+            if (r < rings - 1) { k.triOut(a, c, d, 0.0, 0.0, 0.0); }
+        }
+    }
+    return k.build();
+}
+
+// Side wall between two rings (bottom radius r0 at y0, top r1 at y1), with
+// cylindrical uvs (v runs top 0 -> bottom 1 over [vTop, vBottom]).
+void glib3dSideWall(Glib3dShapeKit k, double r0, double y0, double r1, double y1, int segs, double phase, double vTop, double vBottom) {
+    int stride = segs + 1;
+    int base = -1;
+    for (int s = 0; s <= segs; s++) {
+        double az = phase + 360.0 * s / segs;
+        double c = cosDegrees(az);
+        double sn = sinDegrees(az);
+        double u = s;
+        int lo = k.vertex(r0 * c, y0, r0 * sn, u / segs, vBottom);
+        k.vertex(r1 * c, y1, r1 * sn, u / segs, vTop);
+        if (base < 0) { base = lo; }
+    }
+    double cy = (y0 + y1) / 2.0;
+    for (int s = 0; s < segs; s++) {
+        int lo0 = base + s * 2;
+        int hi0 = lo0 + 1;
+        int lo1 = lo0 + 2;
+        int hi1 = lo0 + 3;
+        if (r1 > 0.0) {
+            k.triOut(lo0, lo1, hi1, 0.0, cy, 0.0);
+            k.triOut(lo0, hi1, hi0, 0.0, cy, 0.0);
+        } else {
+            k.triOut(lo0, lo1, hi0, 0.0, cy, 0.0);
+        }
+    }
+}
+
+public Mesh3D cylinderMesh(double radius, double height, int segmentCount) {
+    if (!glib3dDimOk(radius) || !glib3dDimOk(height) || segmentCount < 3) { return glib3dInvalidMesh(); }
+    int segs = glib3dCount(segmentCount);
+    Glib3dShapeKit k = new Glib3dShapeKit();
+    double h = height / 2.0;
+    glib3dSideWall(k, radius, 0.0 - h, radius, h, segs, 0.0, 0.0, 1.0);
+    glib3dCap(k, radius, h, segs, 0.0, 0.0, 0.0, 0.0);
+    glib3dCap(k, radius, 0.0 - h, segs, 0.0, 0.0, 0.0, 0.0);
+    return k.build();
+}
+
+public Mesh3D coneMesh(double radius, double height, int segmentCount) {
+    if (!glib3dDimOk(radius) || !glib3dDimOk(height) || segmentCount < 3) { return glib3dInvalidMesh(); }
+    int segs = glib3dCount(segmentCount);
+    Glib3dShapeKit k = new Glib3dShapeKit();
+    double h = height / 2.0;
+    glib3dSideWall(k, radius, 0.0 - h, 0.0, h, segs, 0.0, 0.0, 1.0);
+    glib3dCap(k, radius, 0.0 - h, segs, 0.0, 0.0, 0.0, 0.0);
+    return k.build();
+}
+
+// height = straight mid-section; total height = height + 2 * radius.
+public Mesh3D capsuleMesh(double radius, double height, int segmentCount) {
+    if (!glib3dDimOk(radius) || !glib3dFinite(height) || height < 0.0 || segmentCount < 3) { return glib3dInvalidMesh(); }
+    int segs = glib3dCount(segmentCount);
+    int half = segs / 2;
+    if (half < 2) { half = 2; }
+    Glib3dShapeKit k = new Glib3dShapeKit();
+    double h = height / 2.0;
+    double total = height + 2.0 * radius;
+    int stride = segs + 1;
+    int rows = 0;
+    // rings: top hemisphere (polar 0..90), bottom hemisphere (90..180), the
+    // mid-section is the band between the two equator rings.
+    for (int r = 0; r <= half * 2 + 1; r++) {
+        double polar = 0.0;
+        double yOff = h;
+        if (r <= half) {
+            polar = 90.0 * r / half;
+        } else {
+            polar = 90.0 + 90.0 * (r - half - 1) / half;
+            yOff = 0.0 - h;
+        }
+        double y = radius * cosDegrees(polar) + yOff;
+        double ring = radius * sinDegrees(polar);
+        for (int s = 0; s <= segs; s++) {
+            double az = 360.0 * s / segs;
+            double u = s;
+            k.vertex(ring * cosDegrees(az), y, ring * sinDegrees(az), u / segs, (total / 2.0 - y) / total);
+        }
+        rows++;
+    }
+    for (int r = 0; r < rows - 1; r++) {
+        for (int s = 0; s < segs; s++) {
+            int a = r * stride + s;
+            int b = a + 1;
+            int c = a + stride + 1;
+            int d = a + stride;
+            if (r > 0) { k.triOut(a, b, c, 0.0, 0.0, 0.0); }
+            if (r < rows - 2) { k.triOut(a, c, d, 0.0, 0.0, 0.0); }
+        }
+    }
+    return k.build();
+}
+
+// Truncated pyramid on y = 0 (top size 0 makes a pyramid).
+Mesh3D glib3dFrustum(double bw, double bd, double tw, double td, double height) {
+    Glib3dShapeKit k = new Glib3dShapeKit();
+    double cy = height / 3.0;
+    double[] bx = [0.0 - bw / 2.0, bw / 2.0, bw / 2.0, 0.0 - bw / 2.0];
+    double[] bz = [0.0 - bd / 2.0, 0.0 - bd / 2.0, bd / 2.0, bd / 2.0];
+    double[] tx = [0.0 - tw / 2.0, tw / 2.0, tw / 2.0, 0.0 - tw / 2.0];
+    double[] tz = [0.0 - td / 2.0, 0.0 - td / 2.0, td / 2.0, td / 2.0];
+    // base
+    int b0 = k.vertex(bx[0], 0.0, bz[0], 0.0, 0.0);
+    int b1 = k.vertex(bx[1], 0.0, bz[1], 1.0, 0.0);
+    int b2 = k.vertex(bx[2], 0.0, bz[2], 1.0, 1.0);
+    int b3 = k.vertex(bx[3], 0.0, bz[3], 0.0, 1.0);
+    k.quadOut(b0, b1, b2, b3, 0.0, cy, 0.0);
+    // top (skipped when it collapses to a point)
+    bool apex = tw <= 0.0 && td <= 0.0;
+    if (!apex) {
+        int t0 = k.vertex(tx[0], height, tz[0], 0.0, 0.0);
+        int t1 = k.vertex(tx[1], height, tz[1], 1.0, 0.0);
+        int t2 = k.vertex(tx[2], height, tz[2], 1.0, 1.0);
+        int t3 = k.vertex(tx[3], height, tz[3], 0.0, 1.0);
+        k.quadOut(t0, t1, t2, t3, 0.0, cy, 0.0);
+    }
+    for (int i = 0; i < 4; i++) {
+        int j = (i + 1) % 4;
+        int l0 = k.vertex(bx[i], 0.0, bz[i], 0.0, 1.0);
+        int l1 = k.vertex(bx[j], 0.0, bz[j], 1.0, 1.0);
+        if (apex) {
+            int top = k.vertex(0.0, height, 0.0, 0.5, 0.0);
+            k.triOut(l0, l1, top, 0.0, cy, 0.0);
+        } else {
+            int u1 = k.vertex(tx[j], height, tz[j], 1.0, 0.0);
+            int u0 = k.vertex(tx[i], height, tz[i], 0.0, 0.0);
+            k.quadOut(l0, l1, u1, u0, 0.0, cy, 0.0);
+        }
+    }
+    return k.build();
+}
+
+public Mesh3D pyramidMesh(double baseWidth, double baseDepth, double height) {
+    if (!glib3dDimOk(baseWidth) || !glib3dDimOk(baseDepth) || !glib3dDimOk(height)) { return glib3dInvalidMesh(); }
+    return glib3dFrustum(baseWidth, baseDepth, 0.0, 0.0, height);
+}
+
+public Mesh3D frustumMesh(double bottomWidth, double bottomDepth, double topWidth, double topDepth, double height) {
+    if (!glib3dDimOk(bottomWidth) || !glib3dDimOk(bottomDepth) || !glib3dDimOk(topWidth) || !glib3dDimOk(topDepth) || !glib3dDimOk(height)) { return glib3dInvalidMesh(); }
+    return glib3dFrustum(bottomWidth, bottomDepth, topWidth, topDepth, height);
+}
+
+public Mesh3D prismMesh(double radius, double height, int sideCount) {
+    if (!glib3dDimOk(radius) || !glib3dDimOk(height) || sideCount < 3) { return glib3dInvalidMesh(); }
+    int n = glib3dCount(sideCount);
+    Glib3dShapeKit k = new Glib3dShapeKit();
+    double h = height / 2.0;
+    // each side its own quad so the flat sides keep planar 0..1 uvs
+    for (int i = 0; i < n; i++) {
+        double a0 = 90.0 + 360.0 * i / n;
+        double a1 = 90.0 + 360.0 * (i + 1) / n;
+        double x0 = radius * cosDegrees(a0);
+        double z0 = radius * sinDegrees(a0);
+        double x1 = radius * cosDegrees(a1);
+        double z1 = radius * sinDegrees(a1);
+        int p0 = k.vertex(x0, 0.0 - h, z0, 0.0, 1.0);
+        int p1 = k.vertex(x1, 0.0 - h, z1, 1.0, 1.0);
+        int p2 = k.vertex(x1, h, z1, 1.0, 0.0);
+        int p3 = k.vertex(x0, h, z0, 0.0, 0.0);
+        k.quadOut(p0, p1, p2, p3, 0.0, 0.0, 0.0);
+    }
+    glib3dCap(k, radius, h, n, 90.0, 0.0, 0.0, 0.0);
+    glib3dCap(k, radius, 0.0 - h, n, 90.0, 0.0, 0.0, 0.0);
+    return k.build();
+}
+
+// Trapezoid in the XY plane (bottom edge at y = -height/2), extruded along z.
+public Mesh3D trapezoidPrismMesh(double bottomWidth, double topWidth, double height, double depth) {
+    if (!glib3dDimOk(bottomWidth) || !glib3dDimOk(topWidth) || !glib3dDimOk(height) || !glib3dDimOk(depth)) { return glib3dInvalidMesh(); }
+    Glib3dShapeKit k = new Glib3dShapeKit();
+    double h = height / 2.0;
+    double d = depth / 2.0;
+    double[] ox = [0.0 - bottomWidth / 2.0, bottomWidth / 2.0, topWidth / 2.0, 0.0 - topWidth / 2.0];
+    double[] oy = [0.0 - h, 0.0 - h, h, h];
+    double[] ou = [0.0, 1.0, 1.0, 0.0];
+    double[] ov = [1.0, 1.0, 0.0, 0.0];
+    // front and back trapezoids
+    for (int side = 0; side < 2; side++) {
+        double z = d;
+        if (side == 1) { z = 0.0 - d; }
+        int a = k.vertex(ox[0], oy[0], z, ou[0], ov[0]);
+        int b = k.vertex(ox[1], oy[1], z, ou[1], ov[1]);
+        int c = k.vertex(ox[2], oy[2], z, ou[2], ov[2]);
+        int e = k.vertex(ox[3], oy[3], z, ou[3], ov[3]);
+        k.quadOut(a, b, c, e, 0.0, 0.0, 0.0);
+    }
+    // four walls around the outline
+    for (int i = 0; i < 4; i++) {
+        int j = (i + 1) % 4;
+        int a = k.vertex(ox[i], oy[i], d, 0.0, 1.0);
+        int b = k.vertex(ox[j], oy[j], d, 1.0, 1.0);
+        int c = k.vertex(ox[j], oy[j], 0.0 - d, 1.0, 0.0);
+        int e = k.vertex(ox[i], oy[i], 0.0 - d, 0.0, 0.0);
+        k.quadOut(a, b, c, e, 0.0, 0.0, 0.0);
+    }
+    return k.build();
+}
+
+// Donut lying in the XZ plane; ringRadius = centre of the tube.
+public Mesh3D torusMesh(double ringRadius, double tubeRadius, int ringSegmentCount, int tubeSegmentCount) {
+    if (!glib3dDimOk(ringRadius) || !glib3dDimOk(tubeRadius) || ringSegmentCount < 3 || tubeSegmentCount < 3) { return glib3dInvalidMesh(); }
+    int rs = glib3dCount(ringSegmentCount);
+    int ts = glib3dCount(tubeSegmentCount);
+    Glib3dShapeKit k = new Glib3dShapeKit();
+    int stride = ts + 1;
+    for (int i = 0; i <= rs; i++) {
+        double a = 360.0 * i / rs;
+        double ca = cosDegrees(a);
+        double sa = sinDegrees(a);
+        for (int j = 0; j <= ts; j++) {
+            double b = 360.0 * j / ts;
+            double rr = ringRadius + tubeRadius * cosDegrees(b);
+            double u = i;
+            double v = j;
+            k.vertex(rr * ca, tubeRadius * sinDegrees(b), rr * sa, u / rs, v / ts);
+        }
+    }
+    for (int i = 0; i < rs; i++) {
+        double am = 360.0 * (i + 0.5) / rs;
+        double cx = ringRadius * cosDegrees(am);
+        double cz = ringRadius * sinDegrees(am);
+        for (int j = 0; j < ts; j++) {
+            int a = i * stride + j;
+            int b = a + 1;
+            int c = a + stride + 1;
+            int d = a + stride;
+            k.quadOut(a, b, c, d, cx, 0.0, cz);
+        }
+    }
+    return k.build();
+}
+
+// Right-angle ramp on y = 0: full height at the back (-z), down to 0 at +z.
+public Mesh3D wedgeMesh(double width, double height, double depth) {
+    if (!glib3dDimOk(width) || !glib3dDimOk(height) || !glib3dDimOk(depth)) { return glib3dInvalidMesh(); }
+    Glib3dShapeKit k = new Glib3dShapeKit();
+    double x = width / 2.0;
+    double z = depth / 2.0;
+    double cy = height / 3.0;
+    double cz = 0.0 - depth / 6.0;
+    // bottom
+    int b0 = k.vertex(0.0 - x, 0.0, 0.0 - z, 0.0, 0.0);
+    int b1 = k.vertex(x, 0.0, 0.0 - z, 1.0, 0.0);
+    int b2 = k.vertex(x, 0.0, z, 1.0, 1.0);
+    int b3 = k.vertex(0.0 - x, 0.0, z, 0.0, 1.0);
+    k.quadOut(b0, b1, b2, b3, 0.0, cy, cz);
+    // back wall
+    int k0 = k.vertex(0.0 - x, 0.0, 0.0 - z, 0.0, 1.0);
+    int k1 = k.vertex(x, 0.0, 0.0 - z, 1.0, 1.0);
+    int k2 = k.vertex(x, height, 0.0 - z, 1.0, 0.0);
+    int k3 = k.vertex(0.0 - x, height, 0.0 - z, 0.0, 0.0);
+    k.quadOut(k0, k1, k2, k3, 0.0, cy, cz);
+    // slope
+    int s0 = k.vertex(0.0 - x, height, 0.0 - z, 0.0, 0.0);
+    int s1 = k.vertex(x, height, 0.0 - z, 1.0, 0.0);
+    int s2 = k.vertex(x, 0.0, z, 1.0, 1.0);
+    int s3 = k.vertex(0.0 - x, 0.0, z, 0.0, 1.0);
+    k.quadOut(s0, s1, s2, s3, 0.0, cy, cz);
+    // two triangular sides
+    for (int side = 0; side < 2; side++) {
+        double sx = 0.0 - x;
+        if (side == 1) { sx = x; }
+        int t0 = k.vertex(sx, 0.0, 0.0 - z, 0.0, 1.0);
+        int t1 = k.vertex(sx, 0.0, z, 1.0, 1.0);
+        int t2 = k.vertex(sx, height, 0.0 - z, 0.0, 0.0);
+        k.triOut(t0, t1, t2, 0.0, cy, cz);
+    }
+    return k.build();
+}

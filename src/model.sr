@@ -1,0 +1,692 @@
+mod export glib3d;
+
+// model.sr -- Model3D (OBJ geometry + one PNG texture + tint) and Texture3D
+// (decoded once through png.qs, shared by path, uploaded once by the
+// renderer).
+//
+// OBJ (SPEC S10, the only v1 model format) is parsed from the raw bytes of
+// fs.read: byte reads are cheap, while per-character string indexing
+// allocates, which matters for the 2-3 MB character files. Supported: v,
+// vt, vn, f with v | v/vt | v//vn | v/vt/vn corners, negative (relative)
+// indices, and polygons (fanned into triangles). Everything else (mtllib,
+// usemtl, o, g, s, l, p) is skipped. A missing or unparsable file yields an
+// INVALID model (valid() == false, problem() says why), never a crash.
+//
+// When every face corner uses the same number for v, vt and vn (what most
+// exporters write for unwelded meshes, and what the anime3d bake writes),
+// the vertex arrays are used as-is; otherwise each corner becomes its own
+// vertex. glib3d's skinned OBJ extension: a `vs j0 j1 j2 j3 w0 w1 w2 w3`
+// line after a `v` gives that vertex four joints + weights (Mesh3D.setSkin;
+// SPEC S17). OBJ vt has its origin bottom-left; Mesh3D uvs are texture space
+// (top-left), so v is flipped on the way in.
+
+import * from fs;
+
+// Byte parsers over a PACKED buffer (eight file bytes per int slot, read
+// with png.qs pngReadFilePacked): a byte[] would spend 8 bytes per element,
+// and compiled Silver never frees (SPEC S16.9). Free functions, because a
+// method returning double is not read back reliably (SPEC S16.1).
+bool glib3dIsSpace(int c) { return c == 32 || c == 9 || c == 13; }
+
+int glib3dSkipSpaces(int[] d, int at, int end) {
+    int i = at;
+    while (i < end) {
+        int c = ((d[(i) >> 3] >> (((i) & 7) << 3)) & 255);
+        if (!glib3dIsSpace(c)) { break; }
+        i++;
+    }
+    return i;
+}
+
+int glib3dLineEnd(int[] d, int at, int end) {
+    int i = at;
+    while (i < end) {
+        int c = ((d[(i) >> 3] >> (((i) & 7) << 3)) & 255);
+        if (c == 10) { break; }
+        i++;
+    }
+    return i;
+}
+
+// Parse a decimal number at cur[0] (sign, digits, '.', digits, e[+-]digits).
+// Advances cur[0]; cur[1] is set to 0 when no digits were found.
+double glib3dObjNumber(int[] d, int[] cur, int end) {
+    int i = glib3dSkipSpaces(d, cur[0], end);
+    bool neg = false;
+    if (i < end) {
+        int c0 = ((d[(i) >> 3] >> (((i) & 7) << 3)) & 255);
+        if (c0 == 45) {
+            neg = true;
+            i++;
+        } else {
+            if (c0 == 43) { i++; }
+        }
+    }
+    double whole = 0.0;
+    int digits = 0;
+    while (i < end) {
+        int c = ((d[(i) >> 3] >> (((i) & 7) << 3)) & 255);
+        if (c < 48 || c > 57) { break; }
+        whole = whole * 10.0 + (c - 48);
+        digits++;
+        i++;
+    }
+    if (i < end) {
+        int dot = ((d[(i) >> 3] >> (((i) & 7) << 3)) & 255);
+        if (dot == 46) {
+            i++;
+            double scale = 0.1;
+            while (i < end) {
+                int c = ((d[(i) >> 3] >> (((i) & 7) << 3)) & 255);
+                if (c < 48 || c > 57) { break; }
+                whole = whole + scale * (c - 48);
+                scale = scale / 10.0;
+                digits++;
+                i++;
+            }
+        }
+    }
+    if (digits > 0 && i < end) {
+        int e = ((d[(i) >> 3] >> (((i) & 7) << 3)) & 255);
+        if (e == 101 || e == 69) {
+            int j = i + 1;
+            bool eneg = false;
+            if (j < end) {
+                int s = ((d[(j) >> 3] >> (((j) & 7) << 3)) & 255);
+                if (s == 45) {
+                    eneg = true;
+                    j++;
+                } else {
+                    if (s == 43) { j++; }
+                }
+            }
+            int ev = 0;
+            int edig = 0;
+            while (j < end) {
+                int c = ((d[(j) >> 3] >> (((j) & 7) << 3)) & 255);
+                if (c < 48 || c > 57) { break; }
+                ev = ev * 10 + (c - 48);
+                edig++;
+                j++;
+            }
+            if (edig > 0) {
+                if (ev > 300) { ev = 300; }
+                for (int k = 0; k < ev; k++) {
+                    if (eneg) {
+                        whole = whole / 10.0;
+                    } else {
+                        whole = whole * 10.0;
+                    }
+                }
+                i = j;
+            }
+        }
+    }
+    cur[0] = i;
+    cur[1] = digits;
+    if (neg) { return 0.0 - whole; }
+    return whole;
+}
+
+// Signed integer at cur[0]; cur[1] = digit count (0 = none).
+int glib3dObjInt(int[] d, int[] cur, int end) {
+    int i = cur[0];
+    bool neg = false;
+    if (i < end) {
+        int c0 = ((d[(i) >> 3] >> (((i) & 7) << 3)) & 255);
+        if (c0 == 45) {
+            neg = true;
+            i++;
+        }
+    }
+    int v = 0;
+    int digits = 0;
+    while (i < end) {
+        int c = ((d[(i) >> 3] >> (((i) & 7) << 3)) & 255);
+        if (c < 48 || c > 57) { break; }
+        v = v * 10 + (c - 48);
+        digits++;
+        i++;
+    }
+    cur[0] = i;
+    cur[1] = digits;
+    if (neg) { return 0 - v; }
+    return v;
+}
+
+// OBJ index (1-based, negative = relative to `count` so far) -> 0-based, or
+// -1 when absent / out of range.
+int glib3dObjIndex(int raw, int count) {
+    if (raw > 0 && raw <= count) { return raw - 1; }
+    if (raw < 0 && count + raw >= 0) { return count + raw; }
+    return -1;
+}
+
+// Parsed OBJ streams (class-field arrays grow safely with push).
+class Glib3dObjData {
+    public double[] vp;
+    public double[] vt;
+    public double[] vn;
+    public int[] vj;
+    public double[] vw;
+    public int[] cv;
+    public int[] ct;
+    public int[] cn;
+    public string err;
+
+    construct() {
+        this.vp = [];
+        this.vt = [];
+        this.vn = [];
+        this.vj = [];
+        this.vw = [];
+        this.cv = [];
+        this.ct = [];
+        this.cn = [];
+        this.err = "";
+    }
+}
+
+Glib3dObjData glib3dParseObj(int[] d, int byteCount) {
+    Glib3dObjData o = new Glib3dObjData();
+    int end = byteCount;
+    int[] cur = new int[2];
+    int[] fv = new int[64];
+    int[] ft = new int[64];
+    int[] fnn = new int[64];
+    int at = 0;
+    while (at < end) {
+        int ls = glib3dSkipSpaces(d, at, end);
+        int le = glib3dLineEnd(d, ls, end);
+        at = le + 1;
+        if (ls >= le) { continue; }
+        int c0 = ((d[(ls) >> 3] >> (((ls) & 7) << 3)) & 255);
+        int c1 = 0;
+        if (ls + 1 < le) { c1 = ((d[(ls + 1) >> 3] >> (((ls + 1) & 7) << 3)) & 255); }
+        if (c0 == 118 && glib3dIsSpace(c1)) {
+            cur[0] = ls + 2;
+            for (int k = 0; k < 3; k++) { o.vp.push(glib3dObjNumber(d, cur, le)); }
+            continue;
+        }
+        if (c0 == 118 && c1 == 116) {
+            cur[0] = ls + 2;
+            double u = glib3dObjNumber(d, cur, le);
+            double v = glib3dObjNumber(d, cur, le);
+            o.vt.push(u);
+            o.vt.push(1.0 - v);
+            continue;
+        }
+        if (c0 == 118 && c1 == 115) {
+            cur[0] = ls + 2;
+            for (int k = 0; k < 4; k++) { o.vj.push(int(glib3dObjNumber(d, cur, le))); }
+            for (int k = 0; k < 4; k++) { o.vw.push(glib3dObjNumber(d, cur, le)); }
+            continue;
+        }
+        if (c0 == 118 && c1 == 110) {
+            cur[0] = ls + 2;
+            for (int k = 0; k < 3; k++) { o.vn.push(glib3dObjNumber(d, cur, le)); }
+            continue;
+        }
+        if (c0 == 102 && glib3dIsSpace(c1)) {
+            int nVerts = o.vp.length / 3;
+            int nTex = o.vt.length / 2;
+            int nNrm = o.vn.length / 3;
+            int count = 0;
+            int i = ls + 2;
+            while (i < le && count < 64) {
+                i = glib3dSkipSpaces(d, i, le);
+                if (i >= le) { break; }
+                cur[0] = i;
+                int rv = glib3dObjInt(d, cur, le);
+                if (cur[1] == 0) { break; }
+                i = cur[0];
+                int rt = 0;
+                int rn = 0;
+                if (i < le) {
+                    int s1 = ((d[(i) >> 3] >> (((i) & 7) << 3)) & 255);
+                    if (s1 == 47) {
+                        i++;
+                        cur[0] = i;
+                        rt = glib3dObjInt(d, cur, le);
+                        i = cur[0];
+                        if (i < le) {
+                            int s2 = ((d[(i) >> 3] >> (((i) & 7) << 3)) & 255);
+                            if (s2 == 47) {
+                                i++;
+                                cur[0] = i;
+                                rn = glib3dObjInt(d, cur, le);
+                                i = cur[0];
+                            }
+                        }
+                    }
+                }
+                int vi = glib3dObjIndex(rv, nVerts);
+                if (vi < 0) {
+                    o.err = "face index out of range";
+                    return o;
+                }
+                fv[count] = vi;
+                ft[count] = glib3dObjIndex(rt, nTex);
+                fnn[count] = glib3dObjIndex(rn, nNrm);
+                count++;
+                // skip anything left of this corner token
+                while (i < le) {
+                    int c = ((d[(i) >> 3] >> (((i) & 7) << 3)) & 255);
+                    if (glib3dIsSpace(c)) { break; }
+                    i++;
+                }
+            }
+            for (int k = 1; k + 1 < count; k++) {
+                o.cv.push(fv[0]);
+                o.ct.push(ft[0]);
+                o.cn.push(fnn[0]);
+                o.cv.push(fv[k]);
+                o.ct.push(ft[k]);
+                o.cn.push(fnn[k]);
+                o.cv.push(fv[k + 1]);
+                o.ct.push(ft[k + 1]);
+                o.cn.push(fnn[k + 1]);
+            }
+        }
+    }
+    return o;
+}
+
+// OBJ streams -> Mesh3D (shared-index fast path, else one vertex per corner).
+Mesh3D glib3dObjMesh(Glib3dObjData o) {
+    int nVerts = o.vp.length / 3;
+    int corners = o.cv.length;
+    if (nVerts == 0 || corners == 0) { return new Mesh3D([], [], []); }
+    bool sameT = true;
+    bool sameN = true;
+    bool anyT = false;
+    bool anyN = false;
+    for (int i = 0; i < corners; i++) {
+        if (o.ct[i] >= 0) { anyT = true; }
+        if (o.cn[i] >= 0) { anyN = true; }
+        if (o.ct[i] != o.cv[i]) { sameT = false; }
+        if (o.cn[i] != o.cv[i]) { sameN = false; }
+    }
+    bool shared = (sameT || !anyT) && (sameN || !anyN);
+    if (shared) {
+        double[] uv = [];
+        if (anyT && o.vt.length >= nVerts * 2) {
+            uv = new double[nVerts * 2];
+            for (int i = 0; i < nVerts * 2; i++) { uv[i] = o.vt[i]; }
+        }
+        Mesh3D m = new Mesh3D(o.vp, uv, o.cv);
+        if (anyN && o.vn.length >= nVerts * 3) {
+            double[] nn = new double[nVerts * 3];
+            for (int i = 0; i < nVerts * 3; i++) { nn[i] = o.vn[i]; }
+            m.setNormals(nn);
+        }
+        if (o.vj.length == nVerts * 4 && o.vw.length == nVerts * 4) { m.setSkin(o.vj, o.vw); }
+        return m;
+    }
+    double[] p = new double[corners * 3];
+    double[] t = new double[corners * 2];
+    double[] n = new double[corners * 3];
+    int[] ix = new int[corners];
+    bool allN = anyN;
+    for (int i = 0; i < corners; i++) {
+        int v = o.cv[i];
+        p[i * 3] = o.vp[v * 3];
+        p[i * 3 + 1] = o.vp[v * 3 + 1];
+        p[i * 3 + 2] = o.vp[v * 3 + 2];
+        int tv = o.ct[i];
+        if (tv >= 0) {
+            t[i * 2] = o.vt[tv * 2];
+            t[i * 2 + 1] = o.vt[tv * 2 + 1];
+        }
+        int nv = o.cn[i];
+        if (nv >= 0) {
+            n[i * 3] = o.vn[nv * 3];
+            n[i * 3 + 1] = o.vn[nv * 3 + 1];
+            n[i * 3 + 2] = o.vn[nv * 3 + 2];
+        } else {
+            allN = false;
+        }
+        ix[i] = i;
+    }
+    Mesh3D m = new Mesh3D(p, t, ix);
+    if (allN) { m.setNormals(n); }
+    if (o.vj.length == nVerts * 4 && o.vw.length == nVerts * 4) {
+        int[] sj = new int[corners * 4];
+        double[] sw = new double[corners * 4];
+        for (int i = 0; i < corners; i++) {
+            int v = o.cv[i];
+            for (int k = 0; k < 4; k++) {
+                sj[i * 4 + k] = o.vj[v * 4 + k];
+                sw[i * 4 + k] = o.vw[v * 4 + k];
+            }
+        }
+        m.setSkin(sj, sw);
+    }
+    return m;
+}
+
+// ---- Texture3D -------------------------------------------------------------
+
+// A decoded RGBA texture: two texels per int slot (R | G<<8 | B<<16 | A<<24
+// each), the layout vulkan.qs createRgbaTexture uploads. The CPU copy is
+// dropped once the renderer has it on the GPU.
+class Texture3D {
+    private string tpath;
+    private bool ok;
+    private int tw;
+    private int th;
+    private int[] pk;
+    private int ecode;
+    private FontTexture gpu;
+    private bool rep;
+
+    construct(string texturePath) {
+        this.rep = false;
+        this.tpath = texturePath;
+        this.ok = false;
+        this.tw = 0;
+        this.th = 0;
+        this.pk = [];
+        this.ecode = 10;
+        this.gpu = null;
+        if (texturePath == "") { return; }
+        if (texturePath == "#white") {
+            this.tw = 4;
+            this.th = 4;
+            this.pk = new int[8];
+            for (int i = 0; i < 8; i++) { this.pk[i] = 4294967295 | (4294967295 << 32); }
+            this.ecode = 0;
+            this.ok = true;
+            return;
+        }
+        // decoded before? the cache holds the exact packed upload layout
+        int[] key = glib3dPngKey(texturePath);
+        if (key[0] > 0) {
+            int[] dims = new int[2];
+            int[] cached = glib3dCacheRead(texturePath, key, dims);
+            if (cached.length > 0) {
+                this.pk = cached;
+                this.tw = dims[0];
+                this.th = dims[1];
+                this.ecode = 0;
+                this.ok = true;
+                return;
+            }
+        }
+        PngImage img = pngDecode(texturePath);
+        if (img == null) { return; }
+        this.ecode = img.error();
+        if (!img.valid()) { return; }
+        int w = img.width();
+        int h = img.height();
+        if (w <= 0 || h <= 0) { return; }
+        // png.qs hands back RGBA packed two pixels per slot: the upload
+        // layout itself, no conversion pass and no second copy
+        this.pk = img.packedRgba();
+        this.tw = w;
+        this.th = h;
+        this.ok = true;
+        if (key[0] > 0) { glib3dCacheWrite(texturePath, key, w, h, this.pk); }
+    }
+
+    public bool valid() { return this.ok; }
+    public string texturePath() { return this.tpath; }
+    public int width() { return this.tw; }
+    public int height() { return this.th; }
+    public int error() { return this.ecode; }
+
+    // Tile instead of clamping at the edges (floors, walls). Takes effect at
+    // upload, i.e. set it before the first draw.
+    public void setRepeat(bool isRepeating) { this.rep = isRepeating; }
+    public bool repeat() { return this.rep; }
+
+    // --- renderer hand-off (internal) ---------------------------------------
+    public int[] packedPixels() { return this.pk; }
+    public FontTexture gpuTexture() { return this.gpu; }
+    public void attachGpu(FontTexture texture) {
+        this.gpu = texture;
+        this.pk = [];
+    }
+
+    public void destroy() {
+        if (this.gpu != null) { this.gpu.destroy(); }
+        this.gpu = null;
+        this.pk = [];
+        this.ok = false;
+        this.tw = 0;
+        this.th = 0;
+    }
+}
+
+// ---- decoded-texture cache ---------------------------------------------------
+//
+// A 4096x4096 PNG takes seconds to inflate in pure Silver; its decoded pixels
+// are cached next to it as <path>.g3dcache (32-byte header + the packed RGBA
+// exactly as uploaded) and read back with one fread next time. The header
+// keys the PNG: magic, width | height << 32, the PNG's byte length, and a
+// checksum of its first 64 and last 32 bytes (IHDR + the last IDAT's CRC),
+// so an edited texture is decoded again. Any failure (read-only folder,
+// short file, mismatched key) silently falls back to decoding.
+
+import { fopen, fread, fwrite, fclose, fseek, ftell } from win32.msvcrt;
+import { fopen, fread, fwrite, fclose, fseek, ftell } from linux.libc;
+
+int GLIB3D_CACHE_MAGIC = 4851151590651658823;
+
+// [byteLength, checksum] of a PNG file, [0, 0] when unreadable.
+int[] glib3dPngKey(string path) {
+    int[] key = new int[2];
+    int fp = 0;
+    try { fp = fopen(path, "rb"); } catch (string problem) { fp = 0; }
+    if (fp == 0) { return key; }
+    fseek(fp, 0, 2);
+    int n = ftell(fp) & 0xFFFFFFFF;
+    if (n < 96) {
+        fclose(fp);
+        return key;
+    }
+    int[] head = new int[8];
+    int[] tail = new int[4];
+    fseek(fp, 0, 0);
+    int a = fread(head, 1, 64, fp) & 0xFFFFFFFF;
+    fseek(fp, n - 32, 0);
+    int b = fread(tail, 1, 32, fp) & 0xFFFFFFFF;
+    fclose(fp);
+    if (a != 64 || b != 32) { return key; }
+    int sum = n;
+    for (int i = 0; i < 8; i++) { sum = (sum * 31 + head[i]) & 9223372036854775807; }
+    for (int i = 0; i < 4; i++) { sum = (sum * 31 + tail[i]) & 9223372036854775807; }
+    key[0] = n;
+    key[1] = sum;
+    return key;
+}
+
+int[] glib3dCacheRead(string path, int[] key, int[] dims) {
+    int fp = 0;
+    try { fp = fopen(path + ".g3dcache", "rb"); } catch (string problem) { fp = 0; }
+    if (fp == 0) { return new int[0]; }
+    int[] head = new int[4];
+    int got = fread(head, 1, 32, fp) & 0xFFFFFFFF;
+    if (got != 32 || head[0] != GLIB3D_CACHE_MAGIC || head[2] != key[0] || head[3] != key[1]) {
+        fclose(fp);
+        return new int[0];
+    }
+    int w = head[1] & 0xFFFFFFFF;
+    int h = (head[1] >> 32) & 0xFFFFFFFF;
+    if (w <= 0 || h <= 0 || w > 16384 || h > 16384) {
+        fclose(fp);
+        return new int[0];
+    }
+    int slots = (w * h + 1) / 2;
+    int[] px = new int[slots];
+    int bytes = slots * 8;
+    int read = fread(px, 1, bytes, fp) & 0xFFFFFFFF;
+    fclose(fp);
+    if (read != bytes) { return new int[0]; }
+    dims[0] = w;
+    dims[1] = h;
+    return px;
+}
+
+void glib3dCacheWrite(string path, int[] key, int w, int h, int[] px) {
+    int fp = 0;
+    try { fp = fopen(path + ".g3dcache", "wb"); } catch (string problem) { fp = 0; }
+    if (fp == 0) { return; }
+    int[] head = new int[4];
+    head[0] = GLIB3D_CACHE_MAGIC;
+    head[1] = w | (h << 32);
+    head[2] = key[0];
+    head[3] = key[1];
+    fwrite(head, 1, 32, fp);
+    int slots = (w * h + 1) / 2;
+    fwrite(px, 1, slots * 8, fp);
+    fclose(fp);
+}
+
+// Every distinct texture path decodes once: the six poses of a character
+// share one Texture3D (and one GPU image).
+class Glib3dTextureCache {
+    private Texture3D[] list;
+
+    construct() { this.list = []; }
+
+    public Texture3D get(string texturePath) {
+        for (int i = 0; i < this.list.length; i++) {
+            Texture3D t = this.list[i];
+            if (t.texturePath() == texturePath && t.valid()) { return t; }
+        }
+        Texture3D made = new Texture3D(texturePath);
+        if (made.valid()) { this.list.push(made); }
+        return made;
+    }
+
+    public int count() { return this.list.length; }
+    public Texture3D at(int index) {
+        if (index < 0 || index >= this.list.length) { return null; }
+        return this.list[index];
+    }
+
+    public void clear() {
+        for (int i = 0; i < this.list.length; i++) { this.list[i].destroy(); }
+        this.list = [];
+    }
+}
+
+Glib3dTextureCache[] GLIB3D_TEXTURES = [null];
+
+Glib3dTextureCache glib3dTextures() {
+    if (GLIB3D_TEXTURES[0] == null) { GLIB3D_TEXTURES[0] = new Glib3dTextureCache(); }
+    return GLIB3D_TEXTURES[0];
+}
+
+// Load (or reuse) a PNG texture by path; check valid() on the result.
+public Texture3D loadTexture3D(string texturePath) { return glib3dTextures().get(texturePath); }
+
+// ---- Model3D ---------------------------------------------------------------
+
+class Model3D {
+    private string mpath;
+    private bool ok;
+    private Mesh3D msh;
+    private Texture3D texr;
+    private int tintCol;
+    private string why;
+
+    construct(string modelPath) {
+        this.mpath = modelPath;
+        this.ok = false;
+        this.msh = null;
+        this.texr = null;
+        this.tintCol = 4294967295;
+        this.why = "";
+        if (modelPath == "") {
+            this.why = "empty path";
+            return;
+        }
+        if (!modelPath.endsWith(".obj") && !modelPath.endsWith(".OBJ")) {
+            this.why = "not an .obj file";
+            return;
+        }
+        int[] size = new int[1];
+        int[] data = pngReadFilePacked(modelPath, size);
+        if (size[0] <= 0) {
+            this.why = "cannot read " + modelPath;
+            return;
+        }
+        Glib3dObjData o = glib3dParseObj(data, size[0]);
+        if (o.err != "") {
+            this.why = o.err;
+            return;
+        }
+        Mesh3D m = glib3dObjMesh(o);
+        if (!m.valid()) {
+            this.why = "no usable geometry: " + m.problem();
+            return;
+        }
+        this.msh = m;
+        this.ok = true;
+    }
+
+    public bool valid() { return this.ok; }
+    public string modelPath() { return this.mpath; }
+    public string problem() { return this.why; }
+    public Mesh3D mesh() { return this.msh; }
+
+    public int triangleCount() {
+        if (this.msh == null) { return 0; }
+        return this.msh.triangleCount();
+    }
+
+    // Use an already-built mesh (a shape factory, generated geometry) as this
+    // model's geometry. Returns false (and keeps the old mesh) when invalid.
+    public bool setMesh(Mesh3D mesh) {
+        if (mesh == null || !mesh.valid()) { return false; }
+        this.msh = mesh;
+        this.ok = true;
+        this.why = "";
+        return true;
+    }
+
+    // PNG only. On a missing/corrupt file returns false and keeps the last
+    // texture (SPEC S9).
+    public bool setTexture(string texturePath) {
+        Texture3D t = loadTexture3D(texturePath);
+        if (!t.valid()) { return false; }
+        this.texr = t;
+        return true;
+    }
+
+    public bool hasTexture() { return this.texr != null; }
+    public Texture3D texture() { return this.texr; }
+
+    // Untextured (or tinted) colour, 0..255 channels; white = texel as-is.
+    public void setTint(int red, int green, int blue, int alpha) { this.tintCol = glib3dPackColor(red, green, blue, alpha); }
+    public int tint() { return this.tintCol; }
+
+    public void destroy() {
+        if (this.msh != null) { this.msh.destroy(); }
+        this.msh = null;
+        this.texr = null;
+        this.ok = false;
+    }
+}
+
+// A model wrapping a mesh (shapes as entities): `modelFromMesh(boxMesh(...))`.
+public Model3D modelFromMesh(Mesh3D mesh) {
+    Model3D m = new Model3D("");
+    m.setMesh(mesh);
+    return m;
+}
+
+int glib3dChannel(int v) {
+    if (v < 0) { return 0; }
+    if (v > 255) { return 255; }
+    return v;
+}
+
+int glib3dPackColor(int red, int green, int blue, int alpha) {
+    return glib3dChannel(red) | (glib3dChannel(green) << 8) | (glib3dChannel(blue) << 16) | (glib3dChannel(alpha) << 24);
+}
+
+// Public form of the rgba packing every *tint/color parameter takes.
+public int color3D(int red, int green, int blue, int alpha) { return glib3dPackColor(red, green, blue, alpha); }

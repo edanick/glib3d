@@ -1,0 +1,444 @@
+mod export glib3d;
+
+// anim.sr -- skeletal animation (SPEC S17): Animation3D (baked clips loaded
+// from an .anim3d file) and Animator3D (plays and crossfades clips, samples
+// the bone palette the renderer's skinned path uploads each draw).
+//
+// .anim3d is TEXT, one record per line:
+//   anim3d 1
+//   joints N
+//   joint k name                     (N lines, informational)
+//   socket name joint m00 .. m23     (12 floats, row-major 3x4)
+//   clip name frames fps loop        (loop 0/1), then `frames` lines of
+//   f m00 .. m23  (N joints x 12 floats: the joint's SKIN matrix rows)
+// A skin matrix maps a bind-pose mesh vertex straight to its posed position
+// (bind inverse already folded in), so skinning is palette[j] * v and a
+// socket's model-space pose is palette[joint] * socketMatrix. Looping clips
+// repeat their first frame at the end (the bake samples t = 0..duration).
+//
+// Memory: the file is read packed (eight bytes per int slot) and parsed in
+// two passes so the frame array is allocated once at its final size; the
+// animator samples into arrays it owns -- update() never allocates.
+
+int ANIM3D_MAX_JOINTS = 256;
+
+class Animation3D {
+    private string apath;
+    private bool ok;
+    private string why;
+    private int nj;
+    private string[] jointNames;
+    private string[] clipNames;
+    private string[] socketNames;
+    public int[] clipStart;
+    public int[] clipFrames;
+    public int[] clipFps;
+    public int[] clipLoops;
+    public int[] socketJoints;
+    public double[] socketMats;
+    public double[] frames;
+
+    construct(string animPath) {
+        this.apath = animPath;
+        this.ok = false;
+        this.why = "";
+        this.nj = 0;
+        this.jointNames = [];
+        this.clipNames = [];
+        this.socketNames = [];
+        this.clipStart = [];
+        this.clipFrames = [];
+        this.clipFps = [];
+        this.clipLoops = [];
+        this.socketJoints = [];
+        this.socketMats = [];
+        this.frames = [];
+        int[] size = new int[1];
+        int[] d = pngReadFilePacked(animPath, size);
+        if (size[0] <= 0) {
+            this.why = "cannot read " + animPath;
+            return;
+        }
+        this.why = this.parse(d, size[0]);
+        this.ok = this.why == "";
+    }
+
+    public bool valid() { return this.ok; }
+    public string problem() { return this.why; }
+    public string animPath() { return this.apath; }
+    public int jointCount() { return this.nj; }
+    public int clipCount() { return this.clipNames.length; }
+    public int socketCount() { return this.socketNames.length; }
+
+    public string clipName(int clip) {
+        if (clip < 0 || clip >= this.clipNames.length) { return ""; }
+        return this.clipNames[clip];
+    }
+
+    public string jointName(int joint) {
+        if (joint < 0 || joint >= this.jointNames.length) { return ""; }
+        return this.jointNames[joint];
+    }
+
+    // -1 when there is no such clip / socket / joint.
+    public int clipIndex(string name) {
+        for (int i = 0; i < this.clipNames.length; i++) {
+            if (this.clipNames[i] == name) { return i; }
+        }
+        return -1;
+    }
+
+    public int socketIndex(string name) {
+        for (int i = 0; i < this.socketNames.length; i++) {
+            if (this.socketNames[i] == name) { return i; }
+        }
+        return -1;
+    }
+
+    public int jointIndex(string name) {
+        for (int i = 0; i < this.jointNames.length; i++) {
+            if (this.jointNames[i] == name) { return i; }
+        }
+        return -1;
+    }
+
+    public bool clipLooping(int clip) {
+        if (clip < 0 || clip >= this.clipLoops.length) { return false; }
+        return this.clipLoops[clip] != 0;
+    }
+
+    // Frame count / rate of a clip (0 for a bad index).
+    public int clipFrameCount(int clip) {
+        if (clip < 0 || clip >= this.clipFrames.length) { return 0; }
+        return this.clipFrames[clip];
+    }
+
+    // pass 1 sizes everything, pass 2 fills it; "" = parsed
+    private string parse(int[] d, int end) {
+        int[] cur = new int[2];
+        int total = 0;
+        int at = 0;
+        bool header = false;
+        while (at < end) {
+            int ls = glib3dSkipSpaces(d, at, end);
+            int le = glib3dLineEnd(d, ls, end);
+            at = le + 1;
+            if (ls >= le) { continue; }
+            int kind = glib3dAnimKind(d, ls, le);
+            if (kind == 1) { header = true; }
+            if (kind == 2) {
+                cur[0] = glib3dSkipSpaces(d, ls + 6, le);
+                this.nj = glib3dObjInt(d, cur, le);
+            }
+            if (kind == 5) {
+                cur[0] = glib3dTokenEnd(d, glib3dSkipSpaces(d, ls + 4, le), le);
+                cur[0] = glib3dSkipSpaces(d, cur[0], le);
+                int n = glib3dObjInt(d, cur, le);
+                if (n > 0) { total += n; }
+            }
+        }
+        if (!header) { return "not an anim3d file"; }
+        if (this.nj <= 0 || this.nj > ANIM3D_MAX_JOINTS) { return "joint count out of range"; }
+        int per = this.nj * 12;
+        this.frames = new double[total * per];
+        int frame = 0;
+        int inClip = 0;
+        at = 0;
+        while (at < end) {
+            int ls = glib3dSkipSpaces(d, at, end);
+            int le = glib3dLineEnd(d, ls, end);
+            at = le + 1;
+            if (ls >= le) { continue; }
+            int kind = glib3dAnimKind(d, ls, le);
+            if (kind == 3) {
+                cur[0] = glib3dSkipSpaces(d, ls + 5, le);
+                glib3dObjInt(d, cur, le);
+                this.jointNames.push(glib3dAnimToken(d, cur, le));
+            }
+            if (kind == 4) {
+                cur[0] = ls + 6;
+                this.socketNames.push(glib3dAnimToken(d, cur, le));
+                cur[0] = glib3dSkipSpaces(d, cur[0], le);
+                int j = glib3dObjInt(d, cur, le);
+                if (j < 0 || j >= this.nj) { return "socket joint out of range"; }
+                this.socketJoints.push(j);
+                for (int k = 0; k < 12; k++) { this.socketMats.push(glib3dObjNumber(d, cur, le)); }
+            }
+            if (kind == 5) {
+                if (inClip > 0) { return "clip " + this.clipNames[this.clipNames.length - 1] + " is short of frames"; }
+                cur[0] = ls + 4;
+                this.clipNames.push(glib3dAnimToken(d, cur, le));
+                cur[0] = glib3dSkipSpaces(d, cur[0], le);
+                int n = glib3dObjInt(d, cur, le);
+                cur[0] = glib3dSkipSpaces(d, cur[0], le);
+                int fps = glib3dObjInt(d, cur, le);
+                cur[0] = glib3dSkipSpaces(d, cur[0], le);
+                int lp = glib3dObjInt(d, cur, le);
+                if (n <= 0 || fps <= 0) { return "bad clip header"; }
+                this.clipStart.push(frame);
+                this.clipFrames.push(n);
+                this.clipFps.push(fps);
+                this.clipLoops.push(lp);
+                inClip = n;
+            }
+            if (kind == 6) {
+                if (inClip <= 0 || frame >= total) { return "frame outside a clip"; }
+                cur[0] = ls + 1;
+                int base = frame * per;
+                for (int k = 0; k < per; k++) {
+                    this.frames[base + k] = glib3dObjNumber(d, cur, le);
+                    if (cur[1] == 0) { return "short frame line"; }
+                }
+                frame++;
+                inClip--;
+            }
+        }
+        if (inClip > 0 || frame != total) { return "truncated clip"; }
+        if (this.clipNames.length == 0) { return "no clips"; }
+        return "";
+    }
+}
+
+// Line kind by its first word: 1 anim3d, 2 joints, 3 joint, 4 socket,
+// 5 clip, 6 f, 0 other.
+int glib3dAnimKind(int[] d, int ls, int le) {
+    int n = glib3dTokenEnd(d, ls, le) - ls;
+    int c0 = ((d[(ls) >> 3] >> (((ls) & 7) << 3)) & 255);
+    if (n == 1 && c0 == 102) { return 6; }
+    if (n == 4 && c0 == 99) { return 5; }
+    if (n == 6 && c0 == 115) { return 4; }
+    if (n == 5 && c0 == 106) { return 3; }
+    if (n == 6 && c0 == 106) { return 2; }
+    if (n == 6 && c0 == 97) { return 1; }
+    return 0;
+}
+
+int glib3dTokenEnd(int[] d, int at, int end) {
+    int i = at;
+    while (i < end) {
+        int c = ((d[(i) >> 3] >> (((i) & 7) << 3)) & 255);
+        if (glib3dIsSpace(c)) { break; }
+        i++;
+    }
+    return i;
+}
+
+// The next space-delimited word at cur[0] as a string (load time only).
+string glib3dAnimToken(int[] d, int[] cur, int end) {
+    int i = glib3dSkipSpaces(d, cur[0], end);
+    int e = glib3dTokenEnd(d, i, end);
+    string out = "";
+    for (int k = i; k < e; k++) {
+        int c = ((d[(k) >> 3] >> (((k) & 7) << 3)) & 255);
+        out = out + (string)char(c);
+    }
+    cur[0] = e;
+    return out;
+}
+
+// Plays one clip at a time with a timed crossfade from the previous one.
+class Animator3D {
+    private Animation3D anim;
+    private int clipA;
+    private double timeA;
+    private int clipB;
+    private double timeB;
+    private double fadeT;
+    private double fadeLen;
+    private double rate;
+    private bool fresh;
+    private double[] pal;
+    private double[] blend;
+
+    construct(Animation3D animation) {
+        this.anim = animation;
+        this.clipA = -1;
+        this.timeA = 0.0;
+        this.clipB = -1;
+        this.timeB = 0.0;
+        this.fadeT = 0.0;
+        this.fadeLen = 0.0;
+        this.rate = 1.0;
+        this.fresh = true;
+        int n = 0;
+        if (animation != null && animation.valid()) { n = animation.jointCount(); }
+        this.pal = new double[n * 12];
+        this.blend = new double[n * 12];
+        for (int j = 0; j < n; j++) {
+            this.pal[j * 12] = 1.0;
+            this.pal[j * 12 + 5] = 1.0;
+            this.pal[j * 12 + 10] = 1.0;
+        }
+        if (n > 0) { this.play(0, 0.0); }
+    }
+
+    public bool valid() { return this.pal.length > 0; }
+    public Animation3D animation() { return this.anim; }
+    public int jointCount() { return this.pal.length / 12; }
+    public int clip() { return this.clipA; }
+    public double timeNow() { return this.timeA; }
+
+    // Switch to `clip` with a crossfade of fadeSeconds (0 = cut). Playing
+    // the clip that is already current does nothing; replay() restarts.
+    public void play(int clip, double fadeSeconds) {
+        if (clip == this.clipA) { return; }
+        this.replay(clip, fadeSeconds);
+    }
+
+    public void replay(int clip, double fadeSeconds) {
+        if (!this.valid() || clip < 0 || clip >= this.anim.clipCount()) { return; }
+        if (this.clipA >= 0 && fadeSeconds > 0.0 && !this.fresh) {
+            this.clipB = this.clipA;
+            this.timeB = this.timeA;
+            this.fadeT = 0.0;
+            this.fadeLen = fadeSeconds;
+        } else {
+            this.clipB = -1;
+            this.fadeLen = 0.0;
+        }
+        this.clipA = clip;
+        this.timeA = 0.0;
+        this.sample();
+    }
+
+    public void playName(string name, double fadeSeconds) { this.play(this.anim.clipIndex(name), fadeSeconds); }
+
+    // Playback rate multiplier (1 = authored speed).
+    public void setSpeed(double factor) {
+        if (glib3dFinite(factor) && factor >= 0.0) { this.rate = factor; }
+    }
+
+    // Jump the current clip to `seconds` in.
+    public void seek(double seconds) {
+        if (!glib3dFinite(seconds) || seconds < 0.0) { return; }
+        this.timeA = seconds;
+        this.sample();
+    }
+
+    public void update(double deltaTime) {
+        if (!this.valid() || this.clipA < 0) { return; }
+        if (!glib3dFinite(deltaTime) || deltaTime < 0.0) { return; }
+        double dt = deltaTime * this.rate;
+        this.timeA = this.timeA + dt;
+        if (this.clipB >= 0) {
+            this.timeB = this.timeB + dt;
+            this.fadeT = this.fadeT + deltaTime;
+            if (this.fadeT >= this.fadeLen) { this.clipB = -1; }
+        }
+        this.fresh = false;
+        this.sample();
+    }
+
+    // A non-looping clip has played to its last frame.
+    public bool finished() {
+        if (this.clipA < 0) { return true; }
+        if (this.anim.clipLooping(this.clipA)) { return false; }
+        return this.timeA >= glib3dClipDuration(this.anim, this.clipA);
+    }
+
+    // The skin palette (jointCount x 12 doubles, row-major 3x4 per joint).
+    public double[] palette() { return this.pal; }
+
+    // Model-space pose of socket s: out = palette[joint] * socket matrix
+    // (bottom row 0 0 0 1). Unknown sockets leave identity.
+    public void socketInto(int socket, Matrix4 out) {
+        if (out == null) { return; }
+        out.loadIdentity();
+        if (!this.valid() || socket < 0 || socket >= this.anim.socketCount()) { return; }
+        int j = this.anim.socketJoints[socket];
+        double[] k = this.anim.socketMats;
+        int kb = socket * 12;
+        int pb = j * 12;
+        for (int r = 0; r < 3; r++) {
+            for (int c = 0; c < 4; c++) {
+                double s = 0.0;
+                for (int q = 0; q < 3; q++) { s = s + this.pal[pb + r * 4 + q] * k[kb + q * 4 + c]; }
+                if (c == 3) { s = s + this.pal[pb + r * 4 + 3]; }
+                out.set(r, c, s);
+            }
+        }
+    }
+
+    // Model-space position of joint j's skin translation applied to a
+    // bind-pose point (x, y, z) -> out[0..2].
+    public void jointPointInto(int joint, double x, double y, double z, double[] out) {
+        if (out == null || out.length < 3 || joint < 0 || joint >= this.jointCount()) { return; }
+        int b = joint * 12;
+        out[0] = this.pal[b] * x + this.pal[b + 1] * y + this.pal[b + 2] * z + this.pal[b + 3];
+        out[1] = this.pal[b + 4] * x + this.pal[b + 5] * y + this.pal[b + 6] * z + this.pal[b + 7];
+        out[2] = this.pal[b + 8] * x + this.pal[b + 9] * y + this.pal[b + 10] * z + this.pal[b + 11];
+    }
+
+    private void sample() {
+        if (this.clipA < 0) { return; }
+        glib3dSampleClip(this.anim, this.clipA, this.timeA, this.pal);
+        if (this.clipB < 0 || this.fadeLen <= 0.0) { return; }
+        glib3dSampleClip(this.anim, this.clipB, this.timeB, this.blend);
+        double w = this.fadeT / this.fadeLen;
+        if (w > 1.0) { w = 1.0; }
+        w = w * w * (3.0 - 2.0 * w);
+        double v = 1.0 - w;
+        for (int i = 0; i < this.pal.length; i++) { this.pal[i] = this.pal[i] * w + this.blend[i] * v; }
+    }
+}
+
+// Seconds from the first to the last frame of a clip.
+double glib3dClipDuration(Animation3D a, int clip) {
+    int n = a.clipFrameCount(clip);
+    if (n <= 1) { return 0.0; }
+    double frames = n - 1;
+    double fps = a.clipFps[clip];
+    return frames / fps;
+}
+
+// Seconds the animator's current clip has played (free function: methods
+// returning double are not read back reliably, SPEC S16.1).
+public double animatorTime3D(Animator3D a) { return a.timeNow(); }
+
+// Normalised progress 0..1 of the current clip (looping clips wrap).
+public double animatorProgress3D(Animator3D a) {
+    Animation3D anim = a.animation();
+    int c = a.clip();
+    if (anim == null || c < 0) { return 0.0; }
+    double len = glib3dClipDuration(anim, c);
+    if (len <= 0.0) { return 1.0; }
+    double t = animatorTime3D(a);
+    if (anim.clipLooping(c)) {
+        int laps = int(t / len);
+        t = t - len * laps;
+    }
+    double p = t / len;
+    if (p > 1.0) { p = 1.0; }
+    return p;
+}
+
+// Clip duration in seconds (0 for a bad index).
+public double clipDuration3D(Animation3D a, int clip) {
+    if (a == null || clip < 0 || clip >= a.clipCount()) { return 0.0; }
+    return glib3dClipDuration(a, clip);
+}
+
+// Linear sample of a clip at time t into out (jointCount x 12).
+void glib3dSampleClip(Animation3D a, int clip, double t, double[] out) {
+    int n = a.clipFrames[clip];
+    double fps = a.clipFps[clip];
+    double x = t * fps;
+    if (x < 0.0) { x = 0.0; }
+    double last = n - 1;
+    if (a.clipLoops[clip] != 0 && n > 1) {
+        int laps = int(x / last);
+        x = x - last * laps;
+    }
+    if (x > last) { x = last; }
+    int f0 = int(x);
+    if (f0 > n - 1) { f0 = n - 1; }
+    int f1 = f0 + 1;
+    if (f1 > n - 1) { f1 = n - 1; }
+    double u = x - f0;
+    double v = 1.0 - u;
+    int per = out.length;
+    int b0 = (a.clipStart[clip] + f0) * per;
+    int b1 = (a.clipStart[clip] + f1) * per;
+    double[] fr = a.frames;
+    for (int i = 0; i < per; i++) { out[i] = fr[b0 + i] * v + fr[b1 + i] * u; }
+}

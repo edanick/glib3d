@@ -1,0 +1,17 @@
+{
+    name: "glib3d_test",
+    version: "0.1.0",
+    description: "Headless glib3d checks: math goldens, shape factories + winding, OBJ/PNG loading, camera modes, degrade paths",
+    entry: "src/main.sr",
+    sources: ["src"],
+    output: "build/glib3d_test.exe",
+    type: "console",
+    imports: [
+        "../../build/glib3d.qs",
+        "../../../vulkan-silver/build/vulkan.qs",
+        "../../../png-codec/build/png.qs"
+    ],
+    nativeModules: [
+        { module: "vulkan1", windows: "vulkan-1.dll", linux: "libvulkan.so.1" }
+    ]
+}

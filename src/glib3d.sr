@@ -1,0 +1,42 @@
+mod export glib3d;
+
+// glib3d.sr -- facade of the glib3d module: module declaration, the camera
+// mode constants (SPEC S8) and the bundle notes. No logic lives here.
+//
+// Module index (every file declares `mod export glib3d`, the bundle merges
+// flat, so consumers write exactly `import * from glib3d;`):
+//   math3d.sr   Vector3, Matrix4, perspective/lookAt, degree trig + sqrt
+//               (compiled math.sin/cos/sqrt return 0 -- SPEC S16.2)
+//   mesh.sr     Mesh3D: positions + uvs + indices (+ optional normals),
+//               validation, GPU vertex packing (32-byte mesh vertex,
+//               56-byte skinned vertex)
+//   shapes.sr   the 16 shape factories (SPEC S9 shapes subsection)
+//   model.sr    Model3D (OBJ parse from raw bytes, skinned `vs` lines) +
+//               Texture3D (PNG via png.qs, decoded once, shared by path)
+//   anim.sr     Animation3D (.anim3d clips + sockets) + Animator3D (play,
+//               crossfade, bone palette) -- SPEC S17
+//   entity.sr   Entity3D: placement (x/y/z + yaw/pitch/roll + scale), model,
+//               tint, visibility, update/draw hooks
+//   camera3d.sr Camera3D: view + projection, the five modes
+//   renderer.sr Renderer3D: device, swapchain, depth buffer, mesh + skinned
+//               pipelines, per-frame recording + the 2D overlay stage
+//
+// Rules (SPEC S3/S11): no glib import, no own vk* grants (everything goes
+// through vulkan.qs public API; memcpy is the std msvcrt/libc import every
+// vulkan.qs uploader uses), no #on regions, every free function name is
+// globally unique (glib3d-prefixed when internal), class names end in 3D or
+// are otherwise unique (Vector3, Matrix4).
+//
+// Silver findings this library is shaped around (SPEC S16): a method that
+// returns double is only read correctly when its result is passed straight
+// into a call or returned; assigned or used in arithmetic it is read as an
+// int. So library code reads double FIELDS (own class) or goes through
+// free-function wrappers, and consumers wrap: `double x = readDouble(e.x());`.
+
+int CAMERA3D_FREE = 0;
+int CAMERA3D_FIRST_PERSON = 1;
+int CAMERA3D_THIRD_PERSON = 2;
+int CAMERA3D_SECOND_PERSON = 3;
+int CAMERA3D_SPECTATOR = 4;
+
+string GLIB3D_VERSION = "0.3.0";

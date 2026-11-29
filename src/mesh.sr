@@ -1,0 +1,272 @@
+mod export glib3d;
+
+// mesh.sr -- Mesh3D: CPU geometry (positions + uvs + indices, optional
+// smooth normals), validation, and the packed GPU vertex stream.
+//
+// Geometry is kept as double[] (vulkan-silver S10.9: the verified way to
+// carry it). uvs are TEXTURE space: (0,0) is the image's top-left, v grows
+// down -- the OBJ loader flips OBJ's bottom-left vt into this.
+//
+// GPU form (renderer.sr uploads it once, then every draw is a push-constant
+// MVP): a non-indexed triangle list, one 32-byte vertex per index, four
+// staging slots each: x|y, z|nx, ny|nz, u|v (vulkan.qs createMeshPipeline).
+// Meshes without normals get flat per-face normals, which is the faceted
+// look SPEC S9 asks of the shape factories; OBJ models supply smooth `vn`.
+//
+// Skinned meshes (setSkin: four joint indices + four weights per vertex,
+// from the OBJ `vs` lines) pack 56-byte vertices instead, seven slots:
+// x|y, z|nx, ny|nz, u|v, joints(4 x u8)|w0, w1|w2, w3|0 (vulkan.qs
+// createSkinnedPipelineMS); the renderer draws them through the skinned
+// pipelines with a bone palette.
+//
+// Memory safety: every array is length-checked in construct; an invalid
+// mesh keeps empty arrays, packs to an empty stream and never draws.
+// destroy() releases the GPU buffer and is idempotent.
+
+class Mesh3D {
+    private double[] pos;
+    private double[] tex;
+    private double[] nrm;
+    private int[] idx;
+    private int[] sj;
+    private double[] sw;
+    private bool ok;
+    private int nv;
+    private int ni;
+    private string why;
+    private HostBuffer3D gbuf;
+    private int gcount;
+
+    construct(double[] positions, double[] uvs, int[] indices) {
+        this.ok = false;
+        this.nv = 0;
+        this.ni = 0;
+        this.why = "";
+        this.pos = [];
+        this.tex = [];
+        this.nrm = [];
+        this.idx = [];
+        this.sj = [];
+        this.sw = [];
+        this.gbuf = null;
+        this.gcount = 0;
+        if (positions == null || indices == null) {
+            this.why = "missing positions or indices";
+            return;
+        }
+        if (positions.length == 0 || positions.length % 3 != 0) {
+            this.why = "positions must be x,y,z triples";
+            return;
+        }
+        int count = positions.length / 3;
+        if (indices.length == 0 || indices.length % 3 != 0) {
+            this.why = "indices must be whole triangles";
+            return;
+        }
+        for (int i = 0; i < positions.length; i++) {
+            if (!glib3dFinite(positions[i])) {
+                this.why = "non-finite position";
+                return;
+            }
+        }
+        for (int i = 0; i < indices.length; i++) {
+            if (indices[i] < 0 || indices[i] >= count) {
+                this.why = "index out of range";
+                return;
+            }
+        }
+        double[] u = uvs;
+        if (u == null || u.length != count * 2) { u = new double[count * 2]; }
+        this.pos = positions;
+        this.tex = u;
+        this.idx = indices;
+        this.nv = count;
+        this.ni = indices.length;
+        this.ok = true;
+    }
+
+    public bool valid() { return this.ok; }
+    public int vertexCount() { return this.nv; }
+    public int indexCount() { return this.ni; }
+    public int triangleCount() { return this.ni / 3; }
+    public string problem() { return this.why; }
+    public bool hasNormals() { return this.nrm.length > 0; }
+
+    // Optional smooth normals, one x,y,z triple per vertex. A wrong length
+    // is refused (returns false) and the mesh keeps flat shading.
+    public bool setNormals(double[] normals) {
+        if (!this.ok || normals == null || normals.length != this.nv * 3) { return false; }
+        this.nrm = normals;
+        return true;
+    }
+
+    // Skin weights: joints4 = four joint indices (0..255) per vertex,
+    // weights4 = their four weights. Wrong lengths or bad indices are refused.
+    public bool setSkin(int[] joints4, double[] weights4) {
+        if (!this.ok || joints4 == null || weights4 == null) { return false; }
+        if (joints4.length != this.nv * 4 || weights4.length != this.nv * 4) { return false; }
+        for (int i = 0; i < joints4.length; i++) {
+            if (joints4[i] < 0 || joints4[i] > 255) { return false; }
+        }
+        this.sj = joints4;
+        this.sw = weights4;
+        return true;
+    }
+
+    public bool isSkinned() { return this.sj.length > 0; }
+
+    // Staging slots per GPU vertex: 4 (static) or 7 (skinned).
+    public int vertexSlots() {
+        if (this.sj.length > 0) { return 7; }
+        return 4;
+    }
+
+    // Axis-aligned bounds: out = [minX, minY, minZ, maxX, maxY, maxZ].
+    public void bounds(double[] out) {
+        if (out == null || out.length < 6) { return; }
+        for (int i = 0; i < 6; i++) { out[i] = 0.0; }
+        if (!this.ok || this.pos.length != this.nv * 3) { return; }
+        out[0] = this.pos[0];
+        out[1] = this.pos[1];
+        out[2] = this.pos[2];
+        out[3] = this.pos[0];
+        out[4] = this.pos[1];
+        out[5] = this.pos[2];
+        for (int v = 1; v < this.nv; v++) {
+            for (int a = 0; a < 3; a++) {
+                double p = this.pos[v * 3 + a];
+                if (p < out[a]) { out[a] = p; }
+                if (p > out[3 + a]) { out[3 + a] = p; }
+            }
+        }
+    }
+
+    // The GPU vertex stream (vertexSlots() slots per index). Float conversion runs once
+    // per unique vertex (floatBits is a loop), then corners copy slots.
+    public int[] packVertices() {
+        if (!this.ok || this.pos.length != this.nv * 3 || this.idx.length != this.ni) { return new int[0]; }
+        int[] pb = new int[this.nv * 2];
+        int[] zb = new int[this.nv];
+        int[] ub = new int[this.nv];
+        for (int v = 0; v < this.nv; v++) {
+            pb[v * 2] = floatBits(this.pos[v * 3]);
+            pb[v * 2 + 1] = floatBits(this.pos[v * 3 + 1]);
+            zb[v] = floatBits(this.pos[v * 3 + 2]);
+            ub[v] = floatBits(this.tex[v * 2]) | (floatBits(this.tex[v * 2 + 1]) << 32);
+        }
+        bool smooth = this.nrm.length == this.nv * 3;
+        int[] nb = new int[0];
+        if (smooth) {
+            nb = new int[this.nv * 3];
+            for (int i = 0; i < this.nv * 3; i++) { nb[i] = floatBits(this.nrm[i]); }
+        }
+        bool skinned = this.sj.length == this.nv * 4 && this.sw.length == this.nv * 4;
+        int slots = 4;
+        int[] jb = new int[0];
+        int[] wb = new int[0];
+        if (skinned) {
+            slots = 7;
+            jb = new int[this.nv];
+            wb = new int[this.nv * 2];
+            for (int v = 0; v < this.nv; v++) {
+                jb[v] = this.sj[v * 4] | (this.sj[v * 4 + 1] << 8) | (this.sj[v * 4 + 2] << 16) | (this.sj[v * 4 + 3] << 24);
+                wb[v * 2] = (floatBits(this.sw[v * 4 + 1]) & 0xFFFFFFFF) | (floatBits(this.sw[v * 4 + 2]) << 32);
+                wb[v * 2 + 1] = floatBits(this.sw[v * 4 + 3]) & 0xFFFFFFFF;
+                jb[v] = (jb[v] & 0xFFFFFFFF) | (floatBits(this.sw[v * 4]) << 32);
+            }
+        }
+        int[] out = new int[this.ni * slots];
+        int[] fn = new int[3];
+        for (int t = 0; t < this.ni / 3; t++) {
+            if (!smooth) { this.faceNormalBits(t, fn); }
+            for (int c = 0; c < 3; c++) {
+                int k = t * 3 + c;
+                int v = this.idx[k];
+                int nx = 0;
+                int ny = 0;
+                int nz = 0;
+                if (smooth) {
+                    nx = nb[v * 3];
+                    ny = nb[v * 3 + 1];
+                    nz = nb[v * 3 + 2];
+                } else {
+                    nx = fn[0];
+                    ny = fn[1];
+                    nz = fn[2];
+                }
+                int o = k * slots;
+                out[o] = (pb[v * 2] & 0xFFFFFFFF) | (pb[v * 2 + 1] << 32);
+                out[o + 1] = (zb[v] & 0xFFFFFFFF) | (nx << 32);
+                out[o + 2] = (ny & 0xFFFFFFFF) | (nz << 32);
+                out[o + 3] = ub[v];
+                if (skinned) {
+                    out[o + 4] = jb[v];
+                    out[o + 5] = wb[v * 2];
+                    out[o + 6] = wb[v * 2 + 1];
+                }
+            }
+        }
+        return out;
+    }
+
+    // Unit normal of triangle t ((b - a) x (c - a)), as float bits.
+    private void faceNormalBits(int t, int[] fn) {
+        int a = this.idx[t * 3];
+        int b = this.idx[t * 3 + 1];
+        int c = this.idx[t * 3 + 2];
+        double e1x = this.pos[b * 3] - this.pos[a * 3];
+        double e1y = this.pos[b * 3 + 1] - this.pos[a * 3 + 1];
+        double e1z = this.pos[b * 3 + 2] - this.pos[a * 3 + 2];
+        double e2x = this.pos[c * 3] - this.pos[a * 3];
+        double e2y = this.pos[c * 3 + 1] - this.pos[a * 3 + 1];
+        double e2z = this.pos[c * 3 + 2] - this.pos[a * 3 + 2];
+        double nx = e1y * e2z - e1z * e2y;
+        double ny = e1z * e2x - e1x * e2z;
+        double nz = e1x * e2y - e1y * e2x;
+        double len = squareRoot(nx * nx + ny * ny + nz * nz);
+        if (len < 0.000000001) {
+            fn[0] = 0;
+            fn[1] = 0;
+            fn[2] = 0;
+            return;
+        }
+        fn[0] = floatBits(nx / len);
+        fn[1] = floatBits(ny / len);
+        fn[2] = floatBits(nz / len);
+    }
+
+    // --- renderer hand-off (internal) ---------------------------------------
+    public HostBuffer3D gpuBuffer() { return this.gbuf; }
+    public int gpuVertexCount() { return this.gcount; }
+
+    public void attachGpu(HostBuffer3D buffer, int count) {
+        if (this.gbuf != null) { this.gbuf.destroy(); }
+        this.gbuf = buffer;
+        this.gcount = count;
+    }
+
+    // Drop the CPU copy once uploaded (models keep only the GPU stream).
+    public void releaseCpu() {
+        this.pos = [];
+        this.tex = [];
+        this.nrm = [];
+        this.idx = [];
+        this.sj = [];
+        this.sw = [];
+    }
+
+    public void destroy() {
+        if (this.gbuf != null) { this.gbuf.destroy(); }
+        this.gbuf = null;
+        this.gcount = 0;
+        this.ok = false;
+        this.pos = [];
+        this.tex = [];
+        this.nrm = [];
+        this.idx = [];
+        this.sj = [];
+        this.sw = [];
+        this.nv = 0;
+        this.ni = 0;
+    }
+}

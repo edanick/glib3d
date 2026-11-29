@@ -1,0 +1,266 @@
+mod export glib3d;
+
+// camera3d.sr -- Camera3D: view + perspective projection and the five modes
+// of SPEC S8.
+//
+//   FREE           detached fly camera at (x, y, z) looking along yaw/pitch
+//   FIRST_PERSON   at the target's eye (target + eyeHeight), looking along
+//                  the TARGET's yaw and the camera's pitch
+//   THIRD_PERSON   orbiting the target's pivot (target + pivotHeight) at
+//                  followDistance, behind it along the CAMERA's yaw/pitch --
+//                  keep the camera yaw on the target's yaw for a chase cam,
+//                  or steer it with the mouse for an orbit cam
+//   SECOND_PERSON  in front of the target (along its yaw), looking back at
+//                  its face
+//   SPECTATOR      moves freely like FREE but always looks at the target
+//
+// A target mode with no target behaves as FREE (never a crash). setMode
+// keeps position and follow state; clearFollow() implies FREE. Defaults:
+// FREE, 60 degree vertical field of view, near 0.05, far 500.
+//
+// Yaw 0 looks down -z; positive yaw turns left. Pitch is clamped to
+// [-89, 89] so the view never flips.
+//
+// ORBIT PITCH LIMIT (THIRD_PERSON). A plain orbit puts the camera opposite
+// to where it looks, so looking up swings it down -- under the target,
+// staring up from the floor. setOrbitPitchLimit(maxUp) stops the camera's
+// POSITION at that upward pitch while the VIEW keeps tilting up to the
+// full pitch: the player can look up without the camera sinking. Default
+// 89 (a plain orbit).
+
+class Camera3D {
+    private double px;
+    private double py;
+    private double pz;
+    private double yawDeg;
+    private double pitchDeg;
+    private double fovDeg;
+    private int cmode;
+    private Entity3D tgt;
+    private double eyeH;
+    private double pivotH;
+    private double dist;
+    private double nearP;
+    private double farP;
+    private double ex;
+    private double ey;
+    private double ez;
+    private double fx;
+    private double fy;
+    private double fz;
+    private double orbitUp;
+
+    construct(double x, double y, double z) {
+        this.px = 0.0;
+        this.py = 0.0;
+        this.pz = 0.0;
+        if (glib3dFinite(x)) { this.px = x; }
+        if (glib3dFinite(y)) { this.py = y; }
+        if (glib3dFinite(z)) { this.pz = z; }
+        this.yawDeg = 0.0;
+        this.pitchDeg = 0.0;
+        this.fovDeg = 60.0;
+        this.cmode = CAMERA3D_FREE;
+        this.tgt = null;
+        this.eyeH = 1.6;
+        this.pivotH = 1.3;
+        this.dist = 3.5;
+        this.nearP = 0.05;
+        this.farP = 500.0;
+        this.ex = this.px;
+        this.ey = this.py;
+        this.ez = this.pz;
+        this.fx = 0.0;
+        this.fy = 0.0;
+        this.fz = -1.0;
+        this.orbitUp = 89.0;
+    }
+
+    public void setOrbitPitchLimit(double maxUpDegrees) {
+        if (glib3dFinite(maxUpDegrees)) { this.orbitUp = glib3dClamp(maxUpDegrees, -89.0, 89.0); }
+    }
+    public double orbitPitchLimit() { return this.orbitUp; }
+
+    public int mode() { return this.cmode; }
+    public void setMode(int cameraMode) {
+        if (cameraMode < CAMERA3D_FREE || cameraMode > CAMERA3D_SPECTATOR) { return; }
+        this.cmode = cameraMode;
+    }
+
+    // The mode actually in effect (target modes without a target are FREE).
+    public int effectiveMode() {
+        if (this.tgt == null) { return CAMERA3D_FREE; }
+        return this.cmode;
+    }
+
+    // Eye position of the last view() (x/y/z), i.e. where the camera really is.
+    public double x() { return this.ex; }
+    public double y() { return this.ey; }
+    public double z() { return this.ez; }
+
+    public void setPosition(double x, double y, double z) {
+        if (glib3dFinite(x)) { this.px = x; }
+        if (glib3dFinite(y)) { this.py = y; }
+        if (glib3dFinite(z)) { this.pz = z; }
+        this.ex = this.px;
+        this.ey = this.py;
+        this.ez = this.pz;
+    }
+
+    public double pitch() { return this.pitchDeg; }
+    public double yaw() { return this.yawDeg; }
+    public void setPitch(double pitchDegrees) {
+        if (glib3dFinite(pitchDegrees)) { this.pitchDeg = glib3dClamp(pitchDegrees, -89.0, 89.0); }
+    }
+    public void setYaw(double yawDegrees) {
+        if (glib3dFinite(yawDegrees)) { this.yawDeg = wrapDegrees(yawDegrees); }
+    }
+
+    public double fieldOfView() { return this.fovDeg; }
+    public void setFieldOfView(double fovDegrees) {
+        if (glib3dFinite(fovDegrees)) { this.fovDeg = glib3dClamp(fovDegrees, 10.0, 150.0); }
+    }
+
+    public void setClipPlanes(double nearPlane, double farPlane) {
+        if (!glib3dFinite(nearPlane) || !glib3dFinite(farPlane)) { return; }
+        if (nearPlane <= 0.0 || farPlane <= nearPlane) { return; }
+        this.nearP = nearPlane;
+        this.farP = farPlane;
+    }
+
+    public void follow(Entity3D target) { this.tgt = target; }
+    public void clearFollow() {
+        this.tgt = null;
+        this.cmode = CAMERA3D_FREE;
+    }
+    public Entity3D target() { return this.tgt; }
+
+    // Tuning for the target modes (metres).
+    public void setEyeHeight(double height) {
+        if (glib3dFinite(height)) { this.eyeH = height; }
+    }
+    public void setPivotHeight(double height) {
+        if (glib3dFinite(height)) { this.pivotH = height; }
+    }
+    public void setFollowDistance(double distance) {
+        if (glib3dFinite(distance) && distance > 0.05) { this.dist = distance; }
+    }
+    public double followDistance() { return this.dist; }
+
+    // FREE / SPECTATOR movement. Forward follows the full view direction
+    // (fly camera); right and up stay level / world-up.
+    public void moveForward(double distance) {
+        if (!glib3dFinite(distance)) { return; }
+        double cp = cosDegrees(this.pitchDeg);
+        this.px = this.px - sinDegrees(this.yawDeg) * cp * distance;
+        this.py = this.py + sinDegrees(this.pitchDeg) * distance;
+        this.pz = this.pz - cosDegrees(this.yawDeg) * cp * distance;
+    }
+
+    public void moveRight(double distance) {
+        if (!glib3dFinite(distance)) { return; }
+        this.px = this.px + cosDegrees(this.yawDeg) * distance;
+        this.pz = this.pz - sinDegrees(this.yawDeg) * distance;
+    }
+
+    public void moveUp(double distance) {
+        if (!glib3dFinite(distance)) { return; }
+        this.py = this.py + distance;
+    }
+
+    // Resolve eye + forward for the current mode into ex/ey/ez, fx/fy/fz.
+    private void resolve() {
+        int m = this.effectiveMode();
+        double cp = cosDegrees(this.pitchDeg);
+        double sp = sinDegrees(this.pitchDeg);
+        double dx = 0.0 - sinDegrees(this.yawDeg) * cp;
+        double dy = sp;
+        double dz = 0.0 - cosDegrees(this.yawDeg) * cp;
+        if (m == CAMERA3D_FREE) {
+            this.ex = this.px;
+            this.ey = this.py;
+            this.ez = this.pz;
+            this.fx = dx;
+            this.fy = dy;
+            this.fz = dz;
+            return;
+        }
+        double tx = glib3dEntityX(this.tgt);
+        double ty = glib3dEntityY(this.tgt);
+        double tz = glib3dEntityZ(this.tgt);
+        double tyaw = glib3dEntityYaw(this.tgt);
+        if (m == CAMERA3D_FIRST_PERSON) {
+            this.ex = tx;
+            this.ey = ty + this.eyeH;
+            this.ez = tz;
+            this.fx = 0.0 - sinDegrees(tyaw) * cp;
+            this.fy = sp;
+            this.fz = 0.0 - cosDegrees(tyaw) * cp;
+            return;
+        }
+        double pivotY = ty + this.pivotH;
+        if (m == CAMERA3D_THIRD_PERSON) {
+            double op = this.pitchDeg;
+            if (op > this.orbitUp) { op = this.orbitUp; }
+            double ocp = cosDegrees(op);
+            this.ex = tx + sinDegrees(this.yawDeg) * ocp * this.dist;
+            this.ey = pivotY - sinDegrees(op) * this.dist;
+            this.ez = tz + cosDegrees(this.yawDeg) * ocp * this.dist;
+            this.fx = dx;
+            this.fy = dy;
+            this.fz = dz;
+            return;
+        }
+        if (m == CAMERA3D_SECOND_PERSON) {
+            double ax = 0.0 - sinDegrees(tyaw);
+            double az = 0.0 - cosDegrees(tyaw);
+            this.ex = tx + ax * this.dist;
+            this.ey = ty + this.eyeH;
+            this.ez = tz + az * this.dist;
+            this.fx = tx - this.ex;
+            this.fy = pivotY + (this.eyeH - this.pivotH) * 0.5 - this.ey;
+            this.fz = tz - this.ez;
+            return;
+        }
+        // SPECTATOR: free position, eyes on the target
+        this.ex = this.px;
+        this.ey = this.py;
+        this.ez = this.pz;
+        this.fx = tx - this.px;
+        this.fy = pivotY - this.py;
+        this.fz = tz - this.pz;
+    }
+
+    public Matrix4 view() {
+        this.resolve();
+        Matrix4 v = new Matrix4();
+        glib3dLookAtInto(v, this.ex, this.ey, this.ez, this.fx, this.fy, this.fz, 0.0, 1.0, 0.0);
+        return v;
+    }
+
+    public Matrix4 projection(double aspectRatio) { return perspective(this.fovDeg, aspectRatio, this.nearP, this.farP); }
+
+    // view() / projection() into existing matrices (no per-frame allocation).
+    public void viewInto(Matrix4 out) {
+        if (out == null) { return; }
+        this.resolve();
+        glib3dLookAtInto(out, this.ex, this.ey, this.ez, this.fx, this.fy, this.fz, 0.0, 1.0, 0.0);
+    }
+
+    public void projectionInto(Matrix4 out, double aspectRatio) { perspectiveInto(out, this.fovDeg, aspectRatio, this.nearP, this.farP); }
+
+    // Eye position and (unit) view direction after resolving the mode:
+    // out = [eyeX, eyeY, eyeZ, dirX, dirY, dirZ].
+    public void eyeAndDirection(double[] out) {
+        if (out == null || out.length < 6) { return; }
+        this.resolve();
+        double len = squareRoot(this.fx * this.fx + this.fy * this.fy + this.fz * this.fz);
+        if (len < 0.0000001) { len = 1.0; }
+        out[0] = this.ex;
+        out[1] = this.ey;
+        out[2] = this.ez;
+        out[3] = this.fx / len;
+        out[4] = this.fy / len;
+        out[5] = this.fz / len;
+    }
+}

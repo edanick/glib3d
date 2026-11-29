@@ -1,0 +1,1243 @@
+mod export glib3d;
+
+// renderer.sr -- Renderer3D: the depth-tested Vulkan renderer (SPEC S5/S6).
+//
+// OWNERSHIP. The consumer creates the vulkan.qs Instance and the window
+// Surface (window + surface are per-OS, and bundles cannot hold #on
+// regions); Renderer3D does everything after that through vulkan.qs public
+// API: GPU pick, device, swapchain, depth buffer, colour+depth render pass,
+// pipelines, per-frame recording and present. destroy() releases what the
+// renderer created; the consumer then destroys its Surface and Instance.
+//
+// FRAME. beginFrame(clearColor) -> any number of draws -> endFrame().
+// Opaque draws record immediately. Translucent ones (tint alpha < 255) queue
+// and are drawn back-to-front at endFrame with depth test on and depth write
+// off. Then the 2D overlay: vulkan.qs colour vertices and atlas-text
+// vertices the consumer built (crosshair, HUD), composited with depth off.
+// glib3d does no 2D layout or font rasterising itself -- that is glib /
+// vulkan.qs territory (SPEC S1); it only owns the pass they land in.
+//
+// GEOMETRY ON THE GPU. A mesh uploads once (first draw or prepare()) into
+// its own host-visible vertex buffer (vulkan.qs bindVertex pins offset 0, so
+// one buffer per mesh), as a non-indexed 32-byte-vertex triangle list. Each
+// draw pushes 96 bytes of constants: column-major MVP, linear tint, and the
+// light direction in the MODEL's space (+ ambient), so lighting stays right
+// under any yaw/pitch/roll.
+//
+// One frame in flight: endFrame waits on the frame fence, so CPU-side
+// buffer rewrites can never race the GPU.
+//
+// IMAGE QUALITY (v2): 4x MSAA colour + depth resolved into the swapchain,
+// textures with GPU-built mip chains sampled trilinear + 8x anisotropic
+// (REPEAT addressing for tiling materials, Texture3D.setRepeat), lighting
+// per pixel with three shading modes (unlit, smooth Lambert with hemisphere
+// ambient for scenery, soft cel step + rim light for anime characters), and
+// an optional inverted-hull ink outline per draw.
+//
+// SKINNING (v3, SPEC S17). Skinned meshes (Mesh3D.setSkin) draw through
+// their own pipelines: the vertex shader blends four bones from a palette
+// of 3x4 matrices read from a dynamic uniform buffer (set 1). Every skinned
+// draw appends its palette to a host-visible ring (256-byte aligned slots,
+// rewound each frame -- one frame in flight makes that safe) and binds the
+// one descriptor set at that slot's dynamic offset, so a frame does no
+// descriptor or allocation work. Same push constants and fragment shaders
+// as static meshes.
+
+import { memcpy } from win32.msvcrt;
+import { memcpy } from linux.libc;
+
+int R3D_ACQUIRE_TIMEOUT = 3000000000;
+int R3D_OK = 0;
+int R3D_SKIPPED = -900;
+int R3D_FAILED = -901;
+int R3D_OUT_OF_DATE = -1000001004;
+int R3D_SUBOPTIMAL = 1000001003;
+int R3D_TIMEOUT = 2;
+int R3D_OVERLAY_COLOR_VERTS = 24000;
+int R3D_OVERLAY_TEXT_VERTS = 12000;
+int R3D_MAX_FONTS = 4;
+int R3D_MAX_TRANSLUCENT = 256;
+int R3D_PUSH_SLOTS = 14;
+int R3D_PUSH_BYTES = 112;
+int R3D_PUSH_STAGES = 17;
+int R3D_BONE_WINDOW = 12288;
+int R3D_BONE_RING = 393216;
+int R3D_STAGE_VERTEX = 1;
+
+// Shading modes for drawMeshShaded / Entity3D.setShading.
+int SHADE_UNLIT = 0;
+int SHADE_SMOOTH = 1;
+int SHADE_CEL = 2;
+
+// A host-visible, host-coherent buffer plus its memory, mapped ONCE for its
+// whole life (legal for host-coherent memory). Mapping per upload went
+// through vulkan.qs map()/reqSize(), which allocate small out-arrays -- a
+// per-frame leak, since compiled Silver never frees (SPEC S16.9).
+class HostBuffer3D {
+    private Buffer buf;
+    private DeviceMemory mem;
+    private int sz;
+    private int ok;
+    private int ptr;
+
+    construct(int dev, PhysicalDevice gpu, int sizeBytes, int usage) {
+        this.sz = sizeBytes;
+        this.ok = 0;
+        this.ptr = 0;
+        this.buf = createBuffer(dev, sizeBytes, usage);
+        if (!this.buf.valid()) { return; }
+        int typeIndex = gpu.hostCoherentType(this.buf.reqBits());
+        if (typeIndex < 0) { return; }
+        int need = this.buf.reqSize();
+        this.mem = allocMemory(dev, need, typeIndex);
+        if (!this.mem.valid()) { return; }
+        if (this.mem.bind(this.buf.handle()) != 0) { return; }
+        this.ptr = this.mem.map(need);
+        if (this.ptr == 0) { return; }
+        this.ok = 1;
+    }
+
+    public bool valid() { return this.ok != 0; }
+    public int handle() { return this.buf.handle(); }
+    public int size() { return this.sz; }
+
+    // Clamped to the buffer size: a miscount draws garbage at worst and
+    // never writes past the allocation.
+    public bool upload(int[] src, int bytes) {
+        if (this.ok == 0 || bytes <= 0 || src == null) { return false; }
+        if (bytes > this.sz) { bytes = this.sz; }
+        if (bytes > src.length * 8) { bytes = src.length * 8; }
+        memcpy(this.ptr, src, bytes);
+        return true;
+    }
+
+    // Copy `bytes` of src to byte `offset` of the buffer (clamped).
+    public bool uploadAt(int[] src, int bytes, int offset) {
+        if (this.ok == 0 || bytes <= 0 || src == null || offset < 0) { return false; }
+        if (offset + bytes > this.sz) { return false; }
+        if (bytes > src.length * 8) { bytes = src.length * 8; }
+        memcpy(this.ptr + offset, src, bytes);
+        return true;
+    }
+
+    // GPU -> CPU (screenshots): copy `bytes` out of the mapped buffer.
+    public bool download(int[] dst, int bytes) {
+        if (this.ok == 0 || bytes <= 0 || dst == null) { return false; }
+        if (bytes > this.sz) { bytes = this.sz; }
+        if (bytes > dst.length * 8) { bytes = dst.length * 8; }
+        memcpy(dst, this.ptr, bytes);
+        return true;
+    }
+
+    public void destroy() {
+        if (this.mem != null && this.ptr != 0) { this.mem.unmap(); }
+        this.ptr = 0;
+        if (this.mem != null) { this.mem.destroy(); }
+        if (this.buf != null) { this.buf.destroy(); }
+        this.mem = null;
+        this.buf = null;
+        this.ok = 0;
+    }
+}
+
+// One registered overlay font: GPU atlas, vertex buffer, CPU staging.
+class Glib3dFontSlot {
+    public FontTexture tex;
+    public HostBuffer3D buf;
+    public int[] stage;
+    public int count;
+
+    construct(FontTexture texture, HostBuffer3D buffer) {
+        this.tex = texture;
+        this.buf = buffer;
+        this.stage = new int[R3D_OVERLAY_TEXT_VERTS * 4];
+        this.count = 0;
+    }
+}
+
+// Deferred translucent draws (parallel arrays; class fields grow safely).
+class Glib3dDrawQueue {
+    public int[] push;
+    public int[] bufs;
+    public int[] counts;
+    public int[] sets;
+    public int[] bones;
+    public double[] dist;
+    public int n;
+
+    construct() {
+        this.push = new int[R3D_MAX_TRANSLUCENT * 14];
+        this.bufs = new int[R3D_MAX_TRANSLUCENT];
+        this.counts = new int[R3D_MAX_TRANSLUCENT];
+        this.sets = new int[R3D_MAX_TRANSLUCENT];
+        this.bones = new int[R3D_MAX_TRANSLUCENT];
+        this.dist = new double[R3D_MAX_TRANSLUCENT];
+        this.n = 0;
+    }
+}
+
+Renderer3D[] GLIB3D_ACTIVE = [null];
+
+// Cull mode of the outline pass. The hull must show only its BACK faces;
+// which raster winding that is depends on the projection's y flip, so it
+// is data (verified on hardware, glib3d SPEC S16.8).
+int[] R3D_OUTLINE_CULL = [1];
+
+Renderer3D glib3dActiveRenderer() { return GLIB3D_ACTIVE[0]; }
+
+class Renderer3D {
+    private Instance inst;
+    private Surface surf;
+    private PhysicalDevice gpu;
+    private Device dev;
+    private Queue queue;
+    private int family;
+    private Swapchain swap;
+    private DepthAttachment depth;
+    private RenderPass pass;
+    private ImageView[] views;
+    private Framebuffer[] fbs;
+    private CommandPool pool;
+    private Semaphore semAcquire;
+    private Semaphore[] semRelease;
+    private Fence frameFence;
+    private ShaderModule meshVert;
+    private ShaderModule meshFrag;
+    private ShaderModule blendFrag;
+    private ShaderModule colVert;
+    private ShaderModule colFrag;
+    private ShaderModule txtVert;
+    private ShaderModule txtFrag;
+    private PipelineLayout meshLayout;
+    private PipelineLayout colLayout;
+    private PipelineLayout txtLayout;
+    private Pipeline opaquePipe;
+    private Pipeline blendPipe;
+    private Pipeline outlinePipe;
+    private ShaderModule outVert;
+    private ShaderModule outFrag;
+    private ColorAttachment msColor;
+    private ShaderModule skinVert;
+    private ShaderModule skinOutVert;
+    private PipelineLayout skinLayout;
+    private Pipeline skinOpaque;
+    private Pipeline skinBlend;
+    private Pipeline skinOutline;
+    private HostBuffer3D boneRing;
+    private UniformSet boneSet;
+    private int boneAt;
+    private int[] boneStage;
+    private double[] identityPal;
+    private int[] sDynSet;
+    private int[] sDynOff;
+    private int samples;
+    private int aniso;
+    private double[] eyeModel;
+    private Pipeline colPipe;
+    private Pipeline txtPipe;
+    private Texture3D white;
+    private HostBuffer3D colBuf;
+    private int[] colStage;
+    private int colCount;
+    private Glib3dFontSlot[] fonts;
+    private Glib3dDrawQueue tq;
+    private int[] swapImages;
+    private int swapUsage;
+    private byte[] shotPng;
+    private int shotState;
+    private HostBuffer3D shotBuf;
+
+    private int swapW;
+    private int swapH;
+    private int swapFmt;
+    private int swapCS;
+    private int swapCount;
+    private int swapAlpha;
+    private int swapMode;
+    private int wantW;
+    private int wantH;
+    private int needResize;
+    private bool okFlag;
+    private string err;
+    private int frameOpen;
+    private int imageIndex;
+    private CommandBuffer cmd;
+    private int boundPipe;
+    private int shown;
+    private int drawsThisFrame;
+    private int trisThisFrame;
+    private double lx;
+    private double ly;
+    private double lz;
+    private double ambient;
+    private Camera3D vpCam;
+    private Matrix4 vpMat;
+    private double[] eyeScratch;
+    private double[] lightScratch;
+    private int[] pushScratch;
+    private Matrix4 projMat;
+    private Matrix4 viewMat;
+    private Matrix4 mvpMat;
+    private Matrix4 entMat;
+    private int[] sIndex;
+    private double[] tScratch;
+    private int[] qOrder;
+    private int[] qUsed;
+    private int[] qOne;
+
+    private int[] sAllocInfo;
+    private int[] sAllocOut;
+    private int[] sBeginInfo;
+    private int[] sClear;
+    private int[] sPassInfo;
+    private int[] sVtxBuf;
+    private int[] sVtxOff;
+    private int[] sFree;
+    private int[] sSet;
+    private int[] sSemWait;
+    private int[] sStageMask;
+    private int[] sCmdRef;
+    private int[] sSemSignal;
+    private int[] sSubmitInfo;
+    private int[] sPresentSem;
+    private int[] sPresentSwap;
+    private int[] sPresentIdx;
+    private int[] sPresentInfo;
+    private int[] sFenceRef;
+
+    construct(Instance instance, Surface surface, int width, int height) {
+        this.okFlag = false;
+        this.err = "";
+        this.inst = instance;
+        this.surf = surface;
+        this.family = -1;
+        this.views = [];
+        this.fbs = [];
+        this.semRelease = [];
+        this.fonts = [];
+        this.colCount = 0;
+        this.colStage = new int[R3D_OVERLAY_COLOR_VERTS * 3];
+        this.tq = new Glib3dDrawQueue();
+        this.swapImages = [];
+        this.swapUsage = 16;
+        this.shotPng = new byte[0];
+        this.shotState = 0;
+        this.wantW = width;
+        this.wantH = height;
+        this.needResize = 0;
+        this.frameOpen = 0;
+        this.imageIndex = 0;
+        this.boundPipe = 0;
+        this.shown = 0;
+        this.drawsThisFrame = 0;
+        this.trisThisFrame = 0;
+        this.lx = 0.42;
+        this.ly = 0.82;
+        this.lz = 0.38;
+        this.ambient = 0.62;
+        this.vpCam = null;
+        this.vpMat = new Matrix4();
+        this.eyeScratch = new double[6];
+        this.lightScratch = new double[3];
+        this.pushScratch = new int[R3D_PUSH_SLOTS];
+        this.projMat = new Matrix4();
+        this.viewMat = new Matrix4();
+        this.mvpMat = new Matrix4();
+        this.entMat = new Matrix4();
+        this.sIndex = new int[1];
+        this.tScratch = new double[16];
+        this.qOrder = new int[R3D_MAX_TRANSLUCENT];
+        this.qUsed = new int[R3D_MAX_TRANSLUCENT];
+        this.qOne = new int[R3D_PUSH_SLOTS];
+        this.eyeModel = new double[3];
+        this.boneAt = 0;
+        this.boneStage = new int[R3D_BONE_WINDOW / 8];
+        this.identityPal = new double[ANIM3D_MAX_JOINTS * 12];
+        for (int j = 0; j < ANIM3D_MAX_JOINTS; j++) {
+            this.identityPal[j * 12] = 1.0;
+            this.identityPal[j * 12 + 5] = 1.0;
+            this.identityPal[j * 12 + 10] = 1.0;
+        }
+        this.sDynSet = new int[1];
+        this.sDynOff = new int[1];
+        this.samples = 1;
+        this.aniso = 0;
+        this.sAllocInfo = new int[4];
+        this.sAllocOut = new int[1];
+        this.sBeginInfo = new int[4];
+        this.sClear = new int[4];
+        this.sPassInfo = new int[8];
+        this.sVtxBuf = new int[1];
+        this.sVtxOff = new int[1];
+        this.sFree = new int[1];
+        this.sSet = new int[1];
+        this.sSemWait = new int[1];
+        this.sStageMask = new int[1];
+        this.sCmdRef = new int[1];
+        this.sSemSignal = new int[1];
+        this.sSubmitInfo = new int[9];
+        this.sPresentSem = new int[1];
+        this.sPresentSwap = new int[1];
+        this.sPresentIdx = new int[1];
+        this.sPresentInfo = new int[8];
+        this.sFenceRef = new int[1];
+        if (instance == null || !instance.valid()) {
+            this.err = "invalid Instance";
+            return;
+        }
+        if (surface == null || !surface.valid()) {
+            this.err = "invalid Surface";
+            return;
+        }
+        if (!this.setup()) { return; }
+        this.okFlag = true;
+    }
+
+    public bool valid() { return this.okFlag; }
+    public string error() { return this.err; }
+    public int width() { return this.swapW; }
+    public int height() { return this.swapH; }
+    public int presented() { return this.shown; }
+    public int drawCount() { return this.drawsThisFrame; }
+    public int triangleCount() { return this.trisThisFrame; }
+    public int sampleCount() { return this.samples; }
+    public int anisotropy() { return this.aniso; }
+    public string gpuName() {
+        if (this.gpu == null) { return ""; }
+        return this.gpu.name();
+    }
+
+    // World-space light direction (towards the light) + ambient 0..1
+    // (1 = unlit). Defaults: (0.42, 0.82, 0.38), 0.62.
+    public void setLight(double x, double y, double z, double ambientLevel) {
+        double len = squareRoot(x * x + y * y + z * z);
+        if (len < 0.000001) { return; }
+        this.lx = x / len;
+        this.ly = y / len;
+        this.lz = z / len;
+        this.ambient = glib3dClamp(ambientLevel, 0.0, 1.0);
+    }
+
+    // Window client size changed (or call every frame with the client size;
+    // only a real change rebuilds).
+    public void resize(int width, int height) {
+        if (width == this.wantW && height == this.wantH) { return; }
+        this.wantW = width;
+        this.wantH = height;
+        this.needResize = 1;
+    }
+
+    // ---- setup --------------------------------------------------------------
+
+    private bool fail(string why) {
+        this.err = why;
+        return false;
+    }
+
+    // Discrete and virtual GPUs outrank integrated, which outrank software.
+    private bool pickGpu() {
+        int bestScore = 0;
+        int count = this.inst.deviceCount();
+        for (int i = 0; i < count; i++) {
+            PhysicalDevice g = this.inst.deviceAt(i);
+            int fam = g.presentFamily(this.surf.handle());
+            if (fam < 0) { continue; }
+            int score = 1;
+            if (g.deviceType() == 1) { score = 2; }
+            if (g.deviceType() == 4) { score = 2; }
+            if (g.deviceType() == 2) { score = 3; }
+            if (score <= bestScore) { continue; }
+            bestScore = score;
+            this.gpu = g;
+            this.family = fam;
+        }
+        return this.family >= 0;
+    }
+
+    private bool setup() {
+        if (!this.pickGpu()) { return this.fail("no present-capable graphics device"); }
+        string[] deviceExtensions = ["VK_KHR_swapchain"];
+        // anisotropic filtering when the driver allows it, plain device otherwise
+        this.dev = createDeviceWithFeatures(this.gpu.handle(), this.family, deviceExtensions, true);
+        this.aniso = 8;
+        if (!this.dev.valid()) {
+            this.dev = this.gpu.createDeviceWithExtensions(this.family, deviceExtensions);
+            this.aniso = 0;
+        }
+        if (!this.dev.valid()) { return this.fail("device: " + resultMessage(this.dev.code())); }
+        this.samples = this.gpu.bestColorSamples(4);
+        if (this.samples < 1) { this.samples = 1; }
+        this.queue = this.dev.queue(this.family, 0);
+        if (!this.queue.valid()) { return this.fail("no queue"); }
+        int devH = this.dev.handle();
+        SurfaceCaps caps = this.gpu.surfaceCaps(this.surf.handle());
+        int[] pairs = this.gpu.surfaceFormats(this.surf.handle());
+        int[] modes = this.gpu.surfacePresentModes(this.surf.handle());
+        if (pairs.length < 2 || modes.length < 1) { return this.fail("no surface formats or present modes"); }
+        int fi = glib3dPickFormat(pairs);
+        this.swapFmt = pairs[fi * 2];
+        this.swapCS = pairs[fi * 2 + 1];
+        this.swapMode = glib3dPickMode(modes);
+        this.swapCount = caps.minImageCount() + 1;
+        if (caps.maxImageCount() > 0 && this.swapCount > caps.maxImageCount()) { this.swapCount = caps.maxImageCount(); }
+        this.swapAlpha = glib3dPickAlpha(caps.compositeAlpha());
+        // TRANSFER_SRC (when offered) lets requestScreenshot read frames back
+        this.swapUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT | (caps.usage() & VK_IMAGE_USAGE_TRANSFER_SRC);
+        int ew = caps.extentW();
+        int eh = caps.extentH();
+        if (ew == 4294967295) {
+            ew = glib3dClampInt(this.wantW, caps.minW(), caps.maxW());
+            eh = glib3dClampInt(this.wantH, caps.minH(), caps.maxH());
+        }
+        if (ew <= 0 || eh <= 0) { return this.fail("zero-sized surface"); }
+        this.swap = createSwapchainUsage(devH, this.surf.handle(), this.swapCount, this.swapFmt, this.swapCS, ew, eh, caps.currentTransform(), this.swapAlpha, this.swapMode, 0, this.swapUsage);
+        if (!this.swap.valid()) { return this.fail("swapchain: " + resultMessage(this.swap.code())); }
+        this.swapW = ew;
+        this.swapH = eh;
+        this.pass = createColorDepthRenderPassMS(devH, this.swapFmt, VK_FORMAT_D32_SFLOAT, this.samples);
+        if (!this.pass.valid()) { return this.fail("render pass: " + resultMessage(this.pass.code())); }
+        if (!this.buildTargets()) { return false; }
+        this.pool = createCommandPool(devH, this.family);
+        if (!this.pool.valid()) { return this.fail("command pool"); }
+        this.semAcquire = createSemaphore(devH);
+        this.frameFence = createFence(devH);
+        if (!this.semAcquire.valid() || !this.frameFence.valid()) { return this.fail("sync objects"); }
+        // White fallback texture: its descriptor-set layout is the one every
+        // createRgbaTexture set shares, so the mesh layout is built on it.
+        this.white = new Texture3D("#white");
+        if (!this.uploadTexture(this.white)) { return false; }
+        this.meshVert = createMeshVertexShader2(devH);
+        this.meshFrag = createMeshFragmentShader2(devH);
+        this.blendFrag = createMeshBlendFragmentShader2(devH);
+        this.outVert = createOutlineVertexShader(devH);
+        this.outFrag = createOutlineFragmentShader(devH);
+        if (!this.outVert.valid() || !this.outFrag.valid()) { return this.fail("outline shaders"); }
+        this.colVert = createColorVertShader(devH);
+        this.colFrag = createColorFragShader(devH);
+        this.txtVert = createColorTexVertShader(devH);
+        this.txtFrag = createColorTexFragShader(devH);
+        if (!this.meshVert.valid() || !this.meshFrag.valid() || !this.blendFrag.valid()) { return this.fail("mesh shaders"); }
+        if (!this.colVert.valid() || !this.colFrag.valid() || !this.txtVert.valid() || !this.txtFrag.valid()) { return this.fail("overlay shaders"); }
+        this.meshLayout = createPushPipelineLayout(devH, this.white.gpuTexture().setLayout(), R3D_PUSH_BYTES, R3D_PUSH_STAGES);
+        this.colLayout = createPipelineLayout(devH);
+        if (!this.meshLayout.valid() || !this.colLayout.valid()) { return this.fail("pipeline layouts"); }
+        this.colBuf = new HostBuffer3D(devH, this.gpu, R3D_OVERLAY_COLOR_VERTS * 24, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT);
+        if (!this.colBuf.valid()) { return this.fail("overlay buffer"); }
+        this.skinVert = createSkinVertexShader(devH);
+        this.skinOutVert = createSkinOutlineVertexShader(devH);
+        if (!this.skinVert.valid() || !this.skinOutVert.valid()) { return this.fail("skin shaders"); }
+        this.boneRing = new HostBuffer3D(devH, this.gpu, R3D_BONE_RING, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT);
+        if (!this.boneRing.valid()) { return this.fail("bone buffer"); }
+        this.boneSet = createUniformDynamicSet(devH, this.boneRing.handle(), R3D_BONE_WINDOW, R3D_STAGE_VERTEX);
+        if (!this.boneSet.valid()) { return this.fail("bone set: " + resultMessage(this.boneSet.code())); }
+        this.skinLayout = createPushPipelineLayout2(devH, this.white.gpuTexture().setLayout(), this.boneSet.setLayout(), R3D_PUSH_BYTES, R3D_PUSH_STAGES);
+        if (!this.skinLayout.valid()) { return this.fail("skin layout"); }
+        return this.buildPipelines();
+    }
+
+    private bool buildTargets() {
+        int devH = this.dev.handle();
+        this.depth = createDepthAttachmentMS(devH, this.gpu.handle(), this.swapW, this.swapH, this.samples);
+        if (!this.depth.valid()) { return this.fail("depth buffer: " + resultMessage(this.depth.code())); }
+        if (this.samples > 1) {
+            this.msColor = createColorAttachment(devH, this.gpu.handle(), this.swapFmt, this.swapW, this.swapH, this.samples);
+            if (!this.msColor.valid()) { return this.fail("msaa buffer: " + resultMessage(this.msColor.code())); }
+        }
+        int[] images = this.swap.images();
+        this.swapImages = images;
+        for (int i = 0; i < images.length; i++) {
+            ImageView view = createImageView(devH, images[i], this.swapFmt);
+            if (!view.valid()) { return this.fail("swapchain view"); }
+            this.views.push(view);
+        }
+        for (int i = 0; i < this.views.length; i++) {
+            Framebuffer fb = null;
+            if (this.samples > 1) {
+                fb = createFramebufferDepthMS(devH, this.pass.handle(), this.msColor.view(), this.depth.view(), this.views[i].handle(), this.swapW, this.swapH);
+            } else {
+                fb = createFramebufferDepth(devH, this.pass.handle(), this.views[i].handle(), this.depth.view(), this.swapW, this.swapH);
+            }
+            if (!fb.valid()) { return this.fail("framebuffer: " + resultMessage(fb.code())); }
+            this.fbs.push(fb);
+            // one render-finished semaphore PER swapchain image: present may
+            // still hold image k's semaphore when another image is acquired
+            Semaphore sem = createSemaphore(devH);
+            if (!sem.valid()) { return this.fail("sync objects"); }
+            this.semRelease.push(sem);
+        }
+        return true;
+    }
+
+    private void dropTargets() {
+        for (int i = 0; i < this.fbs.length; i++) { this.fbs[i].destroy(); }
+        this.fbs = [];
+        for (int i = 0; i < this.views.length; i++) { this.views[i].destroy(); }
+        this.views = [];
+        for (int i = 0; i < this.semRelease.length; i++) { this.semRelease[i].destroy(); }
+        this.semRelease = [];
+        if (this.depth != null) { this.depth.destroy(); }
+        this.depth = null;
+        if (this.msColor != null) { this.msColor.destroy(); }
+        this.msColor = null;
+    }
+
+    // Pipelines carry the viewport, so they rebuild with the swapchain.
+    private bool buildPipelines() {
+        int devH = this.dev.handle();
+        int rp = this.pass.handle();
+        if (this.opaquePipe != null) { this.opaquePipe.destroy(); }
+        if (this.blendPipe != null) { this.blendPipe.destroy(); }
+        if (this.outlinePipe != null) { this.outlinePipe.destroy(); }
+        if (this.colPipe != null) { this.colPipe.destroy(); }
+        if (this.txtPipe != null) { this.txtPipe.destroy(); }
+        if (this.skinOpaque != null) { this.skinOpaque.destroy(); }
+        if (this.skinBlend != null) { this.skinBlend.destroy(); }
+        if (this.skinOutline != null) { this.skinOutline.destroy(); }
+        int n = this.samples;
+        this.opaquePipe = createMeshPipelineMS(devH, this.meshLayout.handle(), rp, this.meshVert.handle(), this.meshFrag.handle(), this.swapW, this.swapH, DEPTH_TEST_WRITE, false, n, VK_CULL_NONE);
+        this.blendPipe = createMeshPipelineMS(devH, this.meshLayout.handle(), rp, this.meshVert.handle(), this.blendFrag.handle(), this.swapW, this.swapH, DEPTH_TEST_ONLY, true, n, VK_CULL_NONE);
+        this.outlinePipe = createMeshPipelineMS(devH, this.meshLayout.handle(), rp, this.outVert.handle(), this.outFrag.handle(), this.swapW, this.swapH, DEPTH_TEST_WRITE, false, n, R3D_OUTLINE_CULL[0]);
+        this.colPipe = createColorOverlayPipelineMS(devH, this.colLayout.handle(), rp, this.colVert.handle(), this.colFrag.handle(), this.swapW, this.swapH, n);
+        int sl = this.skinLayout.handle();
+        this.skinOpaque = createSkinnedPipelineMS(devH, sl, rp, this.skinVert.handle(), this.meshFrag.handle(), this.swapW, this.swapH, DEPTH_TEST_WRITE, false, n, VK_CULL_NONE);
+        this.skinBlend = createSkinnedPipelineMS(devH, sl, rp, this.skinVert.handle(), this.blendFrag.handle(), this.swapW, this.swapH, DEPTH_TEST_ONLY, true, n, VK_CULL_NONE);
+        this.skinOutline = createSkinnedPipelineMS(devH, sl, rp, this.skinOutVert.handle(), this.outFrag.handle(), this.swapW, this.swapH, DEPTH_TEST_WRITE, false, n, R3D_OUTLINE_CULL[0]);
+        if (!this.skinOpaque.valid() || !this.skinBlend.valid() || !this.skinOutline.valid()) { return this.fail("skinned pipelines: " + resultMessage(this.skinOpaque.code()) + " / " + resultMessage(this.skinBlend.code()) + " / " + resultMessage(this.skinOutline.code())); }
+        if (!this.outlinePipe.valid()) { return this.fail("outline pipeline: " + resultMessage(this.outlinePipe.code()) + " (opaque " + this.opaquePipe.code() + ", blend " + this.blendPipe.code() + ", overlay " + this.colPipe.code() + ", samples " + n + ", ov " + this.outVert.handle() + ", of " + this.outFrag.handle() + ", mv " + this.meshVert.handle() + ")"); }
+        if (!this.opaquePipe.valid()) { return this.fail("mesh pipeline: " + resultMessage(this.opaquePipe.code())); }
+        if (!this.blendPipe.valid()) { return this.fail("blend pipeline: " + resultMessage(this.blendPipe.code())); }
+        if (!this.colPipe.valid()) { return this.fail("overlay pipeline: " + resultMessage(this.colPipe.code())); }
+        if (this.txtLayout != null) {
+            this.txtPipe = createColorTexOverlayPipelineMS(devH, this.txtLayout.handle(), rp, this.txtVert.handle(), this.txtFrag.handle(), this.swapW, this.swapH, n);
+            if (!this.txtPipe.valid()) { return this.fail("text pipeline: " + resultMessage(this.txtPipe.code())); }
+        }
+        return true;
+    }
+
+    // Rebuild swapchain, depth, framebuffers and pipelines at the requested
+    // size. A minimised window (0x0) skips frames until it comes back.
+    private int rebuild() {
+        SurfaceCaps caps = this.gpu.surfaceCaps(this.surf.handle());
+        int ew = caps.extentW();
+        int eh = caps.extentH();
+        if (ew == 4294967295) {
+            ew = glib3dClampInt(this.wantW, caps.minW(), caps.maxW());
+            eh = glib3dClampInt(this.wantH, caps.minH(), caps.maxH());
+        }
+        if (ew <= 0 || eh <= 0) { return R3D_SKIPPED; }
+        this.needResize = 0;
+        deviceWaitIdle(this.dev.handle());
+        this.dropTargets();
+        int old = this.swap.handle();
+        Swapchain next = createSwapchainUsage(this.dev.handle(), this.surf.handle(), this.swapCount, this.swapFmt, this.swapCS, ew, eh, caps.currentTransform(), this.swapAlpha, this.swapMode, old, this.swapUsage);
+        this.swap.destroy();
+        this.swap = next;
+        if (!this.swap.valid()) {
+            this.fail("swapchain rebuild: " + resultMessage(this.swap.code()));
+            return R3D_FAILED;
+        }
+        this.swapW = ew;
+        this.swapH = eh;
+        if (!this.buildTargets()) { return R3D_FAILED; }
+        if (!this.buildPipelines()) { return R3D_FAILED; }
+        return R3D_OK;
+    }
+
+    // ---- uploads ------------------------------------------------------------
+
+    private bool uploadTexture(Texture3D t) {
+        if (t == null || !t.valid()) { return false; }
+        if (t.gpuTexture() != null) { return true; }
+        int devH = this.dev.handle();
+        int w = t.width();
+        int h = t.height();
+        int bytes = w * h * 4;
+        int levels = mipLevelsFor(w, h);
+        FontTexture tex = createRgbaTextureMip(devH, this.gpu.handle(), w, h, levels, t.repeat(), this.aniso);
+        if (!tex.valid()) { return this.fail("texture image " + t.texturePath() + ": " + resultMessage(tex.code())); }
+        HostBuffer3D staging = new HostBuffer3D(devH, this.gpu, bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
+        bool ok = staging.valid() && staging.upload(t.packedPixels(), bytes);
+        int rc = -1;
+        if (ok) { rc = uploadRgbaTextureMip(devH, this.pool.handle(), this.queue.handle(), tex.image(), staging.handle(), w, h, levels); }
+        staging.destroy();
+        if (!ok || rc != 0) {
+            tex.destroy();
+            return this.fail("texture upload " + t.texturePath());
+        }
+        t.attachGpu(tex);
+        return true;
+    }
+
+    private bool uploadMesh(Mesh3D m) {
+        if (m == null || !m.valid()) { return false; }
+        if (m.gpuBuffer() != null) { return true; }
+        int[] stream = m.packVertices();
+        if (stream.length == 0) { return false; }
+        HostBuffer3D b = new HostBuffer3D(this.dev.handle(), this.gpu, stream.length * 8, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT);
+        if (!b.valid() || !b.upload(stream, stream.length * 8)) {
+            b.destroy();
+            return false;
+        }
+        m.attachGpu(b, stream.length / m.vertexSlots());
+        return true;
+    }
+
+    // Upload a model's mesh + texture now (e.g. behind a loading screen)
+    // instead of on its first draw. Returns false for an unusable model.
+    public bool prepare(Model3D model) {
+        if (!this.okFlag || model == null || !model.valid()) { return false; }
+        if (!this.uploadMesh(model.mesh())) { return false; }
+        if (model.hasTexture()) { return this.uploadTexture(model.texture()); }
+        return true;
+    }
+
+    public bool prepareMesh(Mesh3D mesh) {
+        if (!this.okFlag) { return false; }
+        return this.uploadMesh(mesh);
+    }
+
+    // Register a vulkan.qs FontAtlas for overlay text; returns its font id
+    // (-1 on failure). Up to R3D_MAX_FONTS.
+    public int addFont(FontAtlas atlas) {
+        if (!this.okFlag || atlas == null || !atlas.valid()) { return -1; }
+        if (this.fonts.length >= R3D_MAX_FONTS) { return -1; }
+        int devH = this.dev.handle();
+        int w = atlas.width();
+        int h = atlas.height();
+        FontTexture tex = createFontTexture(devH, this.gpu.handle(), w, h);
+        if (!tex.valid()) { return -1; }
+        HostBuffer3D staging = new HostBuffer3D(devH, this.gpu, w * h, VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
+        bool ok = staging.valid() && staging.upload(atlas.pixels(), w * h);
+        int rc = -1;
+        if (ok) { rc = uploadFontTexture(devH, this.pool.handle(), this.queue.handle(), tex.image(), staging.handle(), w, h); }
+        staging.destroy();
+        if (!ok || rc != 0) {
+            tex.destroy();
+            return -1;
+        }
+        HostBuffer3D vb = new HostBuffer3D(devH, this.gpu, R3D_OVERLAY_TEXT_VERTS * 32, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT);
+        if (!vb.valid()) {
+            tex.destroy();
+            return -1;
+        }
+        if (this.txtLayout == null) {
+            this.txtLayout = createTexturedPipelineLayout(devH, tex.setLayout());
+            if (!this.txtLayout.valid()) {
+                vb.destroy();
+                tex.destroy();
+                this.txtLayout = null;
+                return -1;
+            }
+            this.txtPipe = createColorTexOverlayPipelineMS(devH, this.txtLayout.handle(), this.pass.handle(), this.txtVert.handle(), this.txtFrag.handle(), this.swapW, this.swapH, this.samples);
+        }
+        this.fonts.push(new Glib3dFontSlot(tex, vb));
+        return this.fonts.length - 1;
+    }
+
+    // ---- frame --------------------------------------------------------------
+
+    // Acquire an image and open the pass. False = skip this frame (minimised,
+    // resizing, or a transient acquire failure); do not draw or endFrame.
+    public bool beginFrame(int clearColor) {
+        if (!this.okFlag || this.frameOpen != 0) { return false; }
+        if (this.needResize != 0) {
+            int rb = this.rebuild();
+            if (rb != R3D_OK) {
+                if (rb == R3D_FAILED) { this.okFlag = false; }
+                return false;
+            }
+        }
+        int[] indexOut = this.sIndex;
+        int acquire = this.swap.acquire(R3D_ACQUIRE_TIMEOUT, this.semAcquire.handle(), 0, indexOut);
+        if (acquire == R3D_TIMEOUT) { return false; }
+        if (acquire == R3D_OUT_OF_DATE) {
+            this.needResize = 1;
+            return false;
+        }
+        if (acquire != 0 && acquire != R3D_SUBOPTIMAL) { return false; }
+        int image = indexOut[0] & 0xFFFFFFFF;
+        if (image < 0 || image >= this.fbs.length) { return false; }
+        // ONE command buffer for the renderer's life: the pool has the
+        // RESET_COMMAND_BUFFER flag, so begin() resets it implicitly, and
+        // endFrame waits on the frame fence before the next begin.
+        if (this.cmd == null || !this.cmd.valid()) {
+            this.cmd = this.pool.alloc(this.sAllocInfo, this.sAllocOut);
+        }
+        if (!this.cmd.valid()) { return false; }
+        this.cmd.begin(this.sBeginInfo);
+        this.cmd.beginPassDepth(this.pass.handle(), this.fbs[image].handle(), this.swapW, this.swapH, this.sClear, this.sPassInfo, clearColor);
+        this.imageIndex = image;
+        this.frameOpen = 1;
+        this.boundPipe = 0;
+        this.drawsThisFrame = 0;
+        this.trisThisFrame = 0;
+        this.vpCam = null;
+        this.colCount = 0;
+        // (a field write through an indexed expression, arr[i].f = v, is
+        // silently dropped by silverc 0.7.9 -- go through a local)
+        for (int i = 0; i < this.fonts.length; i++) {
+            Glib3dFontSlot slot = this.fonts[i];
+            slot.count = 0;
+        }
+        this.tq.n = 0;
+        this.boneAt = 0;
+        GLIB3D_ACTIVE[0] = this;
+        return true;
+    }
+
+    // P * V for this camera, cached for the frame.
+    private Matrix4 viewProjection(Camera3D camera) {
+        if (camera == this.vpCam) { return this.vpMat; }
+        double w = this.swapW;
+        double h = this.swapH;
+        if (h <= 0.0) { h = 1.0; }
+        camera.projectionInto(this.projMat, w / h);
+        camera.viewInto(this.viewMat);
+        this.vpMat.multiplyInto(this.projMat, this.viewMat);
+        this.vpCam = camera;
+        return this.vpMat;
+    }
+
+    // Fill pushScratch (112 bytes): MVP (8 slots), linear tint (2),
+    // model-space light + ambient (2), model-space eye + shading mode (2).
+    private void packPush(Matrix4 mvp, Matrix4 model, Camera3D camera, int tint, int shading) {
+        mvp.packColumnMajor(this.pushScratch, 0);
+        this.packTint(tint);
+        model.inverseRotateUnit(this.lx, this.ly, this.lz, this.lightScratch);
+        double amb = this.ambient;
+        if (shading == SHADE_UNLIT) { amb = 1.0; }
+        this.pushScratch[10] = floatBits(this.lightScratch[0]) | (floatBits(this.lightScratch[1]) << 32);
+        this.pushScratch[11] = floatBits(this.lightScratch[2]) | (floatBits(amb) << 32);
+        camera.eyeAndDirection(this.eyeScratch);
+        model.inverseTransformPoint(this.eyeScratch[0], this.eyeScratch[1], this.eyeScratch[2], this.eyeModel);
+        double mode = 0.0;
+        if (shading == SHADE_CEL) { mode = 1.0; }
+        this.pushScratch[12] = floatBits(this.eyeModel[0]) | (floatBits(this.eyeModel[1]) << 32);
+        this.pushScratch[13] = floatBits(this.eyeModel[2]) | (floatBits(mode) << 32);
+    }
+
+    private void packTint(int tint) {
+        double a = (tint >> 24) & 255;
+        this.pushScratch[8] = srgbChannelBits(tint & 255) | (srgbChannelBits((tint >> 8) & 255) << 32);
+        this.pushScratch[9] = srgbChannelBits((tint >> 16) & 255) | (floatBits(a / 255.0) << 32);
+    }
+
+    private void bindPipe(Pipeline p) {
+        if (this.boundPipe == p.handle()) { return; }
+        this.cmd.bind(p.handle());
+        this.boundPipe = p.handle();
+    }
+
+    // Mesh + texture + transform + tint; lit = smooth shading, else unlit.
+    public void drawMesh(Mesh3D mesh, Texture3D texture, Matrix4 transform, Camera3D camera, int tint, bool lit) {
+        int shading = SHADE_UNLIT;
+        if (lit) { shading = SHADE_SMOOTH; }
+        this.drawMeshShaded(mesh, texture, transform, camera, tint, shading, 0.0, 0);
+    }
+
+    // The one draw path. shading = SHADE_UNLIT / SHADE_SMOOTH / SHADE_CEL;
+    // outlineWidth > 0 (metres) adds an inverted-hull ink outline in
+    // outlineColor (rgba int) -- meant for smooth-normal characters.
+    public void drawMeshShaded(Mesh3D mesh, Texture3D texture, Matrix4 transform, Camera3D camera, int tint, int shading, double outlineWidth, int outlineColor) {
+        this.drawSkinnedShaded(mesh, texture, transform, camera, tint, shading, outlineWidth, outlineColor, null);
+    }
+
+    // drawMeshShaded with a bone palette (Animator3D.palette(): joints x 12
+    // doubles). A skinned mesh drawn without one (null) shows its bind
+    // pose; a static mesh ignores the palette.
+    public void drawSkinnedShaded(Mesh3D mesh, Texture3D texture, Matrix4 transform, Camera3D camera, int tint, int shading, double outlineWidth, int outlineColor, double[] palette) {
+        if (this.frameOpen == 0 || mesh == null || camera == null || transform == null) { return; }
+        if (!this.uploadMesh(mesh)) { return; }
+        Texture3D tex = texture;
+        if (tex == null || !this.uploadTexture(tex)) { tex = this.white; }
+        int bones = -1;
+        if (mesh.isSkinned()) {
+            double[] pal = palette;
+            if (pal == null || pal.length < 12) { pal = this.identityPal; }
+            bones = this.uploadBones(pal);
+            if (bones < 0) { return; }
+        }
+        Matrix4 vp = this.viewProjection(camera);
+        this.mvpMat.multiplyInto(vp, transform);
+        this.packPush(this.mvpMat, transform, camera, tint, shading);
+        int count = mesh.gpuVertexCount();
+        int alpha = (tint >> 24) & 255;
+        if (alpha < 255) {
+            this.queueTranslucent(mesh, tex, transform, camera, count, bones);
+            return;
+        }
+        int set = tex.gpuTexture().set();
+        int layout = this.meshLayout.handle();
+        if (bones >= 0) {
+            layout = this.skinLayout.handle();
+            this.bindPipe(this.skinOpaque);
+            this.cmd.bindDynamicSet(layout, 1, this.boneSet.set(), bones, this.sDynSet, this.sDynOff);
+        } else {
+            this.bindPipe(this.opaquePipe);
+        }
+        this.cmd.bindAtlasSet(layout, set, this.sSet);
+        this.cmd.pushConstants(layout, R3D_PUSH_STAGES, R3D_PUSH_BYTES, this.pushScratch);
+        this.cmd.bindVertex(mesh.gpuBuffer().handle(), this.sVtxBuf, this.sVtxOff);
+        this.cmd.drawVertices(count);
+        this.drawsThisFrame++;
+        this.trisThisFrame += count / 3;
+        if (outlineWidth > 0.0) {
+            this.packTint(outlineColor);
+            this.pushScratch[11] = (this.pushScratch[11] & 0xFFFFFFFF) | (floatBits(outlineWidth) << 32);
+            if (bones >= 0) {
+                this.bindPipe(this.skinOutline);
+            } else {
+                this.bindPipe(this.outlinePipe);
+            }
+            this.cmd.pushConstants(layout, R3D_PUSH_STAGES, R3D_PUSH_BYTES, this.pushScratch);
+            this.cmd.drawVertices(count);
+            this.drawsThisFrame++;
+        }
+    }
+
+    // Append a palette to the bone ring; returns its byte offset, or -1
+    // when this frame's ring is full (the draw is then skipped).
+    private int uploadBones(double[] palette) {
+        int joints = palette.length / 12;
+        if (joints > ANIM3D_MAX_JOINTS) { joints = ANIM3D_MAX_JOINTS; }
+        int bytes = joints * 48;
+        int at = this.boneAt;
+        if (at + R3D_BONE_WINDOW > R3D_BONE_RING) { return -1; }
+        int[] st = this.boneStage;
+        for (int i = 0; i < joints * 6; i++) {
+            st[i] = (floatBits(palette[i * 2]) & 0xFFFFFFFF) | (floatBits(palette[i * 2 + 1]) << 32);
+        }
+        if (!this.boneRing.uploadAt(st, bytes, at)) { return -1; }
+        this.boneAt = at + ((bytes + 255) / 256) * 256;
+        return at;
+    }
+
+    private void queueTranslucent(Mesh3D mesh, Texture3D tex, Matrix4 transform, Camera3D camera, int count, int bones) {
+        Glib3dDrawQueue q = this.tq;
+        if (q.n >= R3D_MAX_TRANSLUCENT) { return; }
+        int at = q.n;
+        for (int i = 0; i < R3D_PUSH_SLOTS; i++) { q.push[at * R3D_PUSH_SLOTS + i] = this.pushScratch[i]; }
+        q.bufs[at] = mesh.gpuBuffer().handle();
+        q.counts[at] = count;
+        q.sets[at] = tex.gpuTexture().set();
+        q.bones[at] = bones;
+        camera.eyeAndDirection(this.eyeScratch);
+        double[] t = this.tScratch;
+        transform.copyTo(t);
+        double dx = t[3] - this.eyeScratch[0];
+        double dy = t[7] - this.eyeScratch[1];
+        double dz = t[11] - this.eyeScratch[2];
+        q.dist[at] = dx * dx + dy * dy + dz * dz;
+        q.n = at + 1;
+    }
+
+    private void flushTranslucent() {
+        Glib3dDrawQueue q = this.tq;
+        if (q.n == 0) { return; }
+        // farthest first (insertion order by selection: n is small)
+        int[] order = this.qOrder;
+        int[] used = this.qUsed;
+        for (int k = 0; k < q.n; k++) { used[k] = 0; }
+        for (int k = 0; k < q.n; k++) {
+            int best = -1;
+            for (int i = 0; i < q.n; i++) {
+                if (used[i] != 0) { continue; }
+                if (best < 0 || q.dist[i] > q.dist[best]) { best = i; }
+            }
+            used[best] = 1;
+            order[k] = best;
+        }
+        int[] one = this.qOne;
+        for (int k = 0; k < q.n; k++) {
+            int i = order[k];
+            for (int s = 0; s < R3D_PUSH_SLOTS; s++) { one[s] = q.push[i * R3D_PUSH_SLOTS + s]; }
+            int layout = this.meshLayout.handle();
+            if (q.bones[i] >= 0) {
+                layout = this.skinLayout.handle();
+                this.bindPipe(this.skinBlend);
+                this.cmd.bindDynamicSet(layout, 1, this.boneSet.set(), q.bones[i], this.sDynSet, this.sDynOff);
+            } else {
+                this.bindPipe(this.blendPipe);
+            }
+            this.cmd.bindAtlasSet(layout, q.sets[i], this.sSet);
+            this.cmd.pushConstants(layout, R3D_PUSH_STAGES, R3D_PUSH_BYTES, one);
+            this.cmd.bindVertex(q.bufs[i], this.sVtxBuf, this.sVtxOff);
+            this.cmd.drawVertices(q.counts[i]);
+            this.drawsThisFrame++;
+            this.trisThisFrame += q.counts[i] / 3;
+        }
+        q.n = 0;
+    }
+
+    public void drawModel(Model3D model, Matrix4 transform, Camera3D camera, int tint, bool lit) {
+        int shading = SHADE_UNLIT;
+        if (lit) { shading = SHADE_SMOOTH; }
+        this.drawModelShaded(model, transform, camera, tint, shading, 0.0, 0);
+    }
+
+    public void drawModelShaded(Model3D model, Matrix4 transform, Camera3D camera, int tint, int shading, double outlineWidth, int outlineColor) {
+        if (model == null || !model.valid()) { return; }
+        int t = glib3dMulColor(model.tint(), tint);
+        this.drawMeshShaded(model.mesh(), model.texture(), transform, camera, t, shading, outlineWidth, outlineColor);
+    }
+
+    public void drawEntity(Entity3D entity, Camera3D camera) {
+        if (entity == null || !entity.visible()) { return; }
+        Model3D m = entity.model();
+        if (m == null || !m.valid()) { return; }
+        entity.modelMatrixInto(this.entMat);
+        Animator3D a = entity.animator();
+        if (a == null || !a.valid()) {
+            this.drawModelShaded(m, this.entMat, camera, entity.tint(), entity.shading(), glib3dEntityOutline(entity), entity.outlineColor());
+            return;
+        }
+        int t = glib3dMulColor(m.tint(), entity.tint());
+        this.drawSkinnedShaded(m.mesh(), m.texture(), this.entMat, camera, t, entity.shading(), glib3dEntityOutline(entity), entity.outlineColor(), a.palette());
+    }
+
+    // Overlay colour vertices (vulkan.qs colour staging: 3 slots/vertex, the
+    // drawRectFillCol / drawTriCol / pushColorVtx family, pixel space of
+    // width() x height()). Appended; drawn at endFrame on top of 3D.
+    public void drawOverlay(int[] staging, int vertexCount) {
+        if (this.frameOpen == 0 || staging == null || vertexCount <= 0) { return; }
+        int room = R3D_OVERLAY_COLOR_VERTS - this.colCount;
+        int n = vertexCount;
+        if (n > room) { n = room; }
+        if (n * 3 > staging.length) { n = staging.length / 3; }
+        int base = this.colCount * 3;
+        for (int i = 0; i < n * 3; i++) { this.colStage[base + i] = staging[i]; }
+        this.colCount += n;
+    }
+
+    // Overlay text vertices built with vulkan.qs drawAtlasTextCol against the
+    // FontAtlas registered as `font` (4 slots/vertex).
+    public void drawOverlayText(int font, int[] staging, int vertexCount) {
+        if (this.frameOpen == 0 || staging == null || vertexCount <= 0) { return; }
+        if (font < 0 || font >= this.fonts.length) { return; }
+        Glib3dFontSlot slot = this.fonts[font];
+        int room = R3D_OVERLAY_TEXT_VERTS - slot.count;
+        int n = vertexCount;
+        if (n > room) { n = room; }
+        if (n * 4 > staging.length) { n = staging.length / 4; }
+        int[] dst = slot.stage;
+        int base = slot.count * 4;
+        for (int i = 0; i < n * 4; i++) { dst[base + i] = staging[i]; }
+        slot.count = slot.count + n;
+    }
+
+    // Capture the NEXT presented frame; when that frame's endFrame returns,
+    // screenshotState() is 2 and screenshotPng() holds a complete PNG file.
+    // The bytes come back instead of a written file because fs.write(path,
+    // bytes) is a silent no-op in silverc 0.7.9 (glib3d SPEC S16.6): the
+    // consumer writes them with its OS file API. False when the swapchain
+    // cannot be read back (no TRANSFER_SRC support).
+    public bool requestScreenshot() {
+        if (!this.okFlag) { return false; }
+        if ((this.swapUsage & VK_IMAGE_USAGE_TRANSFER_SRC) == 0) { return false; }
+        this.shotPng = new byte[0];
+        this.shotState = 1;
+        return true;
+    }
+
+    // 0 none, 1 requested, 2 PNG ready, -1 failed.
+    public int screenshotState() { return this.shotState; }
+    public byte[] screenshotPng() { return this.shotPng; }
+
+    private void recordShot() {
+        int bytes = this.swapW * this.swapH * 4;
+        if (this.shotBuf != null && this.shotBuf.size() != bytes) {
+            this.shotBuf.destroy();
+            this.shotBuf = null;
+        }
+        if (this.shotBuf == null) { this.shotBuf = new HostBuffer3D(this.dev.handle(), this.gpu, bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT); }
+        if (!this.shotBuf.valid() || this.imageIndex >= this.swapImages.length) {
+            this.shotState = -1;
+            return;
+        }
+        recordImageCapture(this.cmd.handle(), this.swapImages[this.imageIndex], this.shotBuf.handle(), this.swapW, this.swapH);
+        this.shotState = 3;
+    }
+
+    // After the fence: swizzle BGRA/RGBA rows into RGBA bytes, write the PNG.
+    private void writeShot() {
+        int w = this.swapW;
+        int h = this.swapH;
+        int count = w * h;
+        int[] raw = new int[(count + 1) / 2];
+        if (!this.shotBuf.download(raw, count * 4)) {
+            this.shotState = -1;
+            return;
+        }
+        bool bgra = this.swapFmt == 44 || this.swapFmt == 50;
+        byte[] rgba = new byte[count * 4];
+        for (int i = 0; i < count; i++) {
+            int px = (raw[i / 2] >> ((i % 2) * 32)) & 0xFFFFFFFF;
+            int c0 = px & 255;
+            int c1 = (px >> 8) & 255;
+            int c2 = (px >> 16) & 255;
+            if (bgra) {
+                rgba[i * 4] = c2;
+                rgba[i * 4 + 2] = c0;
+            } else {
+                rgba[i * 4] = c0;
+                rgba[i * 4 + 2] = c2;
+            }
+            rgba[i * 4 + 1] = c1;
+            rgba[i * 4 + 3] = 255;
+        }
+        this.shotPng = pngEncode(w, h, rgba);
+        if (this.shotPng.length > 0) {
+            this.shotState = 2;
+        } else {
+            this.shotState = -1;
+        }
+    }
+
+    // Close the pass, submit, present. Returns 0 on a presented frame.
+    public int endFrame() {
+        if (this.frameOpen == 0) { return R3D_SKIPPED; }
+        this.flushTranslucent();
+        if (this.colCount > 0 && this.colBuf.upload(this.colStage, this.colCount * 24)) {
+            this.bindPipe(this.colPipe);
+            this.cmd.bindVertex(this.colBuf.handle(), this.sVtxBuf, this.sVtxOff);
+            this.cmd.drawVertices(this.colCount);
+        }
+        if (this.txtPipe != null && this.txtPipe.valid()) {
+            for (int f = 0; f < this.fonts.length; f++) {
+                Glib3dFontSlot slot = this.fonts[f];
+                int n = slot.count;
+                if (n <= 0) { continue; }
+                if (!slot.buf.upload(slot.stage, n * 32)) { continue; }
+                this.bindPipe(this.txtPipe);
+                this.cmd.bindAtlasSet(this.txtLayout.handle(), slot.tex.set(), this.sSet);
+                this.cmd.bindVertex(slot.buf.handle(), this.sVtxBuf, this.sVtxOff);
+                this.cmd.drawVertices(n);
+            }
+        }
+        this.cmd.endPass();
+        if (this.shotState == 1) { this.recordShot(); }
+        int endCode = this.cmd.end();
+        this.frameOpen = 0;
+        GLIB3D_ACTIVE[0] = null;
+        if (endCode != 0) { return R3D_FAILED; }
+        int release = this.semRelease[this.imageIndex].handle();
+        int submit = this.queue.submit(this.cmd.handle(), this.semAcquire.handle(), release, this.frameFence.handle(), this.sSemWait, this.sStageMask, this.sCmdRef, this.sSemSignal, this.sSubmitInfo);
+        int show = this.queue.present(this.swap.handle(), release, this.imageIndex, this.sPresentSem, this.sPresentSwap, this.sPresentIdx, this.sPresentInfo);
+        this.sFenceRef[0] = this.frameFence.handle();
+        this.frameFence.wait(R3D_ACQUIRE_TIMEOUT, this.sFenceRef);
+        this.frameFence.reset(this.sFenceRef);
+        if (this.shotState == 3) { this.writeShot(); }
+        if (show == R3D_OUT_OF_DATE || show == R3D_SUBOPTIMAL) { this.needResize = 1; }
+        if (submit == 0 && (show == 0 || show == R3D_SUBOPTIMAL)) {
+            this.shown++;
+            return R3D_OK;
+        }
+        return R3D_FAILED;
+    }
+
+    public void waitIdle() {
+        if (this.dev != null && this.dev.valid()) { deviceWaitIdle(this.dev.handle()); }
+    }
+
+    // Releases everything the renderer created, including the GPU copies of
+    // every texture loaded through loadTexture3D / Model3D.setTexture. Meshes
+    // own their GPU buffers: destroy models/meshes BEFORE the renderer.
+    public void destroy() {
+        this.waitIdle();
+        GLIB3D_ACTIVE[0] = null;
+        glib3dTextures().clear();
+        if (this.white != null) { this.white.destroy(); }
+        this.white = null;
+        for (int i = 0; i < this.fonts.length; i++) {
+            this.fonts[i].tex.destroy();
+            this.fonts[i].buf.destroy();
+        }
+        this.fonts = [];
+        if (this.colBuf != null) { this.colBuf.destroy(); }
+        this.colBuf = null;
+        if (this.shotBuf != null) { this.shotBuf.destroy(); }
+        this.shotBuf = null;
+        if (this.opaquePipe != null) { this.opaquePipe.destroy(); }
+        if (this.blendPipe != null) { this.blendPipe.destroy(); }
+        if (this.outlinePipe != null) { this.outlinePipe.destroy(); }
+        if (this.skinOpaque != null) { this.skinOpaque.destroy(); }
+        if (this.skinBlend != null) { this.skinBlend.destroy(); }
+        if (this.skinOutline != null) { this.skinOutline.destroy(); }
+        if (this.skinLayout != null) { this.skinLayout.destroy(); }
+        if (this.boneSet != null) { this.boneSet.destroy(); }
+        if (this.boneRing != null) { this.boneRing.destroy(); }
+        if (this.skinVert != null) { this.skinVert.destroy(); }
+        if (this.skinOutVert != null) { this.skinOutVert.destroy(); }
+        if (this.outVert != null) { this.outVert.destroy(); }
+        if (this.outFrag != null) { this.outFrag.destroy(); }
+        if (this.colPipe != null) { this.colPipe.destroy(); }
+        if (this.txtPipe != null) { this.txtPipe.destroy(); }
+        if (this.meshLayout != null) { this.meshLayout.destroy(); }
+        if (this.colLayout != null) { this.colLayout.destroy(); }
+        if (this.txtLayout != null) { this.txtLayout.destroy(); }
+        if (this.meshVert != null) { this.meshVert.destroy(); }
+        if (this.meshFrag != null) { this.meshFrag.destroy(); }
+        if (this.blendFrag != null) { this.blendFrag.destroy(); }
+        if (this.colVert != null) { this.colVert.destroy(); }
+        if (this.colFrag != null) { this.colFrag.destroy(); }
+        if (this.txtVert != null) { this.txtVert.destroy(); }
+        if (this.txtFrag != null) { this.txtFrag.destroy(); }
+        if (this.frameFence != null) { this.frameFence.destroy(); }
+        if (this.semAcquire != null) { this.semAcquire.destroy(); }
+        if (this.pool != null) { this.pool.destroy(); }
+        this.dropTargets();
+        if (this.pass != null) { this.pass.destroy(); }
+        if (this.swap != null) { this.swap.destroy(); }
+        if (this.dev != null) { this.dev.destroy(); }
+        this.okFlag = false;
+    }
+}
+
+// rgba * rgba per channel (tint composition).
+int glib3dMulColor(int a, int b) {
+    int r = ((a & 255) * (b & 255)) / 255;
+    int g = (((a >> 8) & 255) * ((b >> 8) & 255)) / 255;
+    int bl = (((a >> 16) & 255) * ((b >> 16) & 255)) / 255;
+    int al = (((a >> 24) & 255) * ((b >> 24) & 255)) / 255;
+    return r | (g << 8) | (bl << 16) | (al << 24);
+}
+
+int glib3dClampInt(int v, int lo, int hi) {
+    if (v < lo) { return lo; }
+    if (v > hi) { return hi; }
+    return v;
+}
+
+// B8G8R8A8_SRGB, then R8G8B8A8_SRGB, then B8G8R8A8_UNORM, else the first.
+int glib3dPickFormat(int[] pairs) {
+    for (int i = 0; i < pairs.length / 2; i++) {
+        if (pairs[i * 2] == 50 && pairs[i * 2 + 1] == 0) { return i; }
+    }
+    for (int i = 0; i < pairs.length / 2; i++) {
+        if (pairs[i * 2] == 43 && pairs[i * 2 + 1] == 0) { return i; }
+    }
+    for (int i = 0; i < pairs.length / 2; i++) {
+        if (pairs[i * 2] == 44 && pairs[i * 2 + 1] == 0) { return i; }
+    }
+    return 0;
+}
+
+// FIFO (vsync, always available), else MAILBOX, else the first offered.
+int glib3dPickMode(int[] modes) {
+    for (int i = 0; i < modes.length; i++) {
+        if (modes[i] == 2) { return 2; }
+    }
+    for (int i = 0; i < modes.length; i++) {
+        if (modes[i] == 1) { return 1; }
+    }
+    if (modes.length > 0) { return modes[0]; }
+    return 2;
+}
+
+int glib3dPickAlpha(int supported) {
+    if ((supported & 1) != 0) { return 1; }
+    if ((supported & 2) != 0) { return 2; }
+    if ((supported & 4) != 0) { return 4; }
+    if ((supported & 8) != 0) { return 8; }
+    return 1;
+}

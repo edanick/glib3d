@@ -1,0 +1,493 @@
+mod export glib3d;
+
+// math3d.sr -- degree trig + sqrt in pure Silver, Vector3, Matrix4, and the
+// perspective / lookAt constructors (SPEC S7/S9).
+//
+// Conventions: right-handed, +y up, the camera looks down -z. Matrices are
+// row-major in memory (m[row * 4 + col]) and act on column vectors
+// (p' = M * p), so `a.multiply(b)` applies b first. The GPU wants GLSL's
+// column-major mat4, which packColumnMajor writes.
+//
+// The trig here exists because compiled `math.sin/cos/tan/sqrt/atan2` return
+// 0 under silverc 0.7.9 (SPEC S16.2). Accuracy is ~1e-9, plenty for
+// rendering: sin is reduced to [-pi/2, pi/2] then a degree-15 Taylor
+// polynomial; sqrt is range-reduced Newton; atan is double argument halving
+// plus a short series.
+
+double GLIB3D_PI = 3.141592653589793;
+double GLIB3D_TWO_PI = 6.283185307179586;
+double GLIB3D_HALF_PI = 1.5707963267948966;
+double GLIB3D_DEG = 0.017453292519943295;
+
+// Compiled Silver never frees memory (SPEC S16.9), so per-frame paths must
+// not allocate: rotations multiply through these two scratch matrices and
+// every "...Into" method writes into a caller-owned object instead of
+// returning a new one.
+double[] GLIB3D_ROT = new double[16];
+double[] GLIB3D_MUL = new double[16];
+
+// Consumer helper for the double-returning-method finding: `readDouble(e.x())`
+// hands the raw result through a call boundary, which is read correctly.
+public double readDouble(double value) { return value; }
+
+double glib3dFloor(double v) {
+    int t = int(v);
+    double d = t;
+    if (d > v) { d = d - 1.0; }
+    return d;
+}
+
+double glib3dAbs(double v) {
+    if (v < 0.0) { return 0.0 - v; }
+    return v;
+}
+
+double glib3dClamp(double v, double lo, double hi) {
+    if (v < lo) { return lo; }
+    if (v > hi) { return hi; }
+    return v;
+}
+
+// NaN compares unequal to itself; anything past 1e300 counts as infinite.
+bool glib3dFinite(double v) {
+    if (v != v) { return false; }
+    if (v > 1.0e300 || v < -1.0e300) { return false; }
+    return true;
+}
+
+double glib3dSinRad(double x) {
+    double r = x - GLIB3D_TWO_PI * glib3dFloor((x + GLIB3D_PI) / GLIB3D_TWO_PI);
+    if (r > GLIB3D_HALF_PI) { r = GLIB3D_PI - r; }
+    if (r < 0.0 - GLIB3D_HALF_PI) { r = 0.0 - GLIB3D_PI - r; }
+    double r2 = r * r;
+    double term = r;
+    double sum = r;
+    for (int k = 1; k < 8; k++) {
+        double a = 2 * k;
+        double b = 2 * k + 1;
+        term = 0.0 - term * r2 / (a * b);
+        sum = sum + term;
+    }
+    return sum;
+}
+
+double glib3dCosRad(double x) { return glib3dSinRad(x + GLIB3D_HALF_PI); }
+
+public double sinDegrees(double angleDegrees) { return glib3dSinRad(angleDegrees * GLIB3D_DEG); }
+
+public double cosDegrees(double angleDegrees) { return glib3dCosRad(angleDegrees * GLIB3D_DEG); }
+
+public double squareRoot(double value) {
+    if (value <= 0.0) { return 0.0; }
+    if (!glib3dFinite(value)) { return value; }
+    double v = value;
+    double f = 1.0;
+    while (v > 4.0) {
+        v = v / 4.0;
+        f = f * 2.0;
+    }
+    while (v < 0.25) {
+        v = v * 4.0;
+        f = f / 2.0;
+    }
+    double x = (v + 1.0) / 2.0;
+    for (int i = 0; i < 6; i++) { x = (x + v / x) / 2.0; }
+    return x * f;
+}
+
+// atan for any x: two halvings atan(x) = 2 atan(x / (1 + sqrt(1 + x^2)))
+// bring |x| below tan(pi/16) ~ 0.2, where 10 series terms are exact enough.
+double glib3dAtanRad(double x) {
+    double y = x;
+    for (int i = 0; i < 3; i++) { y = y / (1.0 + squareRoot(1.0 + y * y)); }
+    double y2 = y * y;
+    double term = y;
+    double sum = y;
+    for (int k = 1; k < 10; k++) {
+        term = 0.0 - term * y2;
+        double d = 2 * k + 1;
+        sum = sum + term / d;
+    }
+    return sum * 8.0;
+}
+
+public double atan2Degrees(double y, double x) {
+    if (x > 0.0) { return glib3dAtanRad(y / x) / GLIB3D_DEG; }
+    if (x < 0.0) {
+        if (y >= 0.0) { return (glib3dAtanRad(y / x) + GLIB3D_PI) / GLIB3D_DEG; }
+        return (glib3dAtanRad(y / x) - GLIB3D_PI) / GLIB3D_DEG;
+    }
+    if (y > 0.0) { return 90.0; }
+    if (y < 0.0) { return -90.0; }
+    return 0.0;
+}
+
+// Wrap any angle into (-180, 180].
+public double wrapDegrees(double angleDegrees) {
+    double a = angleDegrees - 360.0 * glib3dFloor((angleDegrees + 180.0) / 360.0);
+    if (a <= -180.0) { a = a + 360.0; }
+    return a;
+}
+
+class Vector3 {
+    private double vx;
+    private double vy;
+    private double vz;
+
+    construct(double x, double y, double z) {
+        if (!glib3dFinite(x)) { x = 0.0; }
+        if (!glib3dFinite(y)) { y = 0.0; }
+        if (!glib3dFinite(z)) { z = 0.0; }
+        this.vx = x;
+        this.vy = y;
+        this.vz = z;
+    }
+
+    public double x() { return this.vx; }
+    public double y() { return this.vy; }
+    public double z() { return this.vz; }
+
+    public double length() { return squareRoot(this.vx * this.vx + this.vy * this.vy + this.vz * this.vz); }
+
+    public Vector3 normalized() {
+        double len = squareRoot(this.vx * this.vx + this.vy * this.vy + this.vz * this.vz);
+        if (len < 0.0000001) { return new Vector3(0.0, 0.0, 0.0); }
+        return new Vector3(this.vx / len, this.vy / len, this.vz / len);
+    }
+
+    public Vector3 add(Vector3 other) {
+        if (other == null) { return new Vector3(this.vx, this.vy, this.vz); }
+        return new Vector3(this.vx + other.vx, this.vy + other.vy, this.vz + other.vz);
+    }
+
+    public Vector3 subtract(Vector3 other) {
+        if (other == null) { return new Vector3(this.vx, this.vy, this.vz); }
+        return new Vector3(this.vx - other.vx, this.vy - other.vy, this.vz - other.vz);
+    }
+
+    public Vector3 scale(double factor) { return new Vector3(this.vx * factor, this.vy * factor, this.vz * factor); }
+
+    public double dot(Vector3 other) {
+        if (other == null) { return 0.0; }
+        return this.vx * other.vx + this.vy * other.vy + this.vz * other.vz;
+    }
+
+    public Vector3 cross(Vector3 other) {
+        if (other == null) { return new Vector3(0.0, 0.0, 0.0); }
+        return new Vector3(this.vy * other.vz - this.vz * other.vy, this.vz * other.vx - this.vx * other.vz, this.vx * other.vy - this.vy * other.vx);
+    }
+
+    public double distanceTo(Vector3 other) {
+        if (other == null) { return 0.0; }
+        double dx = this.vx - other.vx;
+        double dy = this.vy - other.vy;
+        double dz = this.vz - other.vz;
+        return squareRoot(dx * dx + dy * dy + dz * dz);
+    }
+
+    // Copies the three components into out[0..2] -- the bulk way to read a
+    // Vector3 back as plain doubles (see the double-method note above).
+    public void copyTo(double[] out) {
+        if (out == null || out.length < 3) { return; }
+        out[0] = this.vx;
+        out[1] = this.vy;
+        out[2] = this.vz;
+    }
+}
+
+class Matrix4 {
+    private double[] m;
+
+    construct() {
+        this.m = new double[16];
+        this.m[0] = 1.0;
+        this.m[5] = 1.0;
+        this.m[10] = 1.0;
+        this.m[15] = 1.0;
+    }
+
+    public void loadIdentity() {
+        for (int i = 0; i < 16; i++) { this.m[i] = 0.0; }
+        this.m[0] = 1.0;
+        this.m[5] = 1.0;
+        this.m[10] = 1.0;
+        this.m[15] = 1.0;
+    }
+
+    public double at(int row, int column) {
+        if (row < 0 || row > 3 || column < 0 || column > 3) { return 0.0; }
+        return this.m[row * 4 + column];
+    }
+
+    public void set(int row, int column, double value) {
+        if (row < 0 || row > 3 || column < 0 || column > 3) { return; }
+        if (!glib3dFinite(value)) { return; }
+        this.m[row * 4 + column] = value;
+    }
+
+    public void copyTo(double[] out) {
+        if (out == null || out.length < 16) { return; }
+        for (int i = 0; i < 16; i++) { out[i] = this.m[i]; }
+    }
+
+    public void copyFrom(Matrix4 other) {
+        if (other == null) { return; }
+        for (int i = 0; i < 16; i++) { this.m[i] = other.m[i]; }
+    }
+
+    // this = this * r, where r holds a row-major 4x4 (no allocation: the
+    // product goes through the GLIB3D_MUL scratch).
+    private void postMul(double[] r) {
+        double[] o = GLIB3D_MUL;
+        for (int row = 0; row < 4; row++) {
+            for (int col = 0; col < 4; col++) {
+                double s = 0.0;
+                for (int k = 0; k < 4; k++) { s = s + this.m[row * 4 + k] * r[k * 4 + col]; }
+                o[row * 4 + col] = s;
+            }
+        }
+        for (int i = 0; i < 16; i++) { this.m[i] = o[i]; }
+    }
+
+    private double[] rotScratch() {
+        double[] r = GLIB3D_ROT;
+        for (int i = 0; i < 16; i++) { r[i] = 0.0; }
+        return r;
+    }
+
+    // this = a * b without allocating (a or b may be this).
+    public void multiplyInto(Matrix4 a, Matrix4 b) {
+        if (a == null || b == null) { return; }
+        double[] o = GLIB3D_MUL;
+        for (int row = 0; row < 4; row++) {
+            for (int col = 0; col < 4; col++) {
+                double s = 0.0;
+                for (int k = 0; k < 4; k++) { s = s + a.m[row * 4 + k] * b.m[k * 4 + col]; }
+                o[row * 4 + col] = s;
+            }
+        }
+        for (int i = 0; i < 16; i++) { this.m[i] = o[i]; }
+    }
+
+    // transformPoint into out[0..2] (perspective divide included).
+    public void transformPointInto(double x, double y, double z, double[] out) {
+        double tx = this.m[0] * x + this.m[1] * y + this.m[2] * z + this.m[3];
+        double ty = this.m[4] * x + this.m[5] * y + this.m[6] * z + this.m[7];
+        double tz = this.m[8] * x + this.m[9] * y + this.m[10] * z + this.m[11];
+        double w = this.m[12] * x + this.m[13] * y + this.m[14] * z + this.m[15];
+        if (w != 0.0 && w != 1.0) {
+            tx = tx / w;
+            ty = ty / w;
+            tz = tz / w;
+        }
+        out[0] = tx;
+        out[1] = ty;
+        out[2] = tz;
+        out[3] = w;
+    }
+
+    public void translate(double x, double y, double z) {
+        // Only the last column changes: m[:,3] += m[:,0..2] * (x, y, z).
+        for (int row = 0; row < 4; row++) {
+            this.m[row * 4 + 3] = this.m[row * 4] * x + this.m[row * 4 + 1] * y + this.m[row * 4 + 2] * z + this.m[row * 4 + 3];
+        }
+    }
+
+    public void rotateX(double angleDegrees) {
+        double c = cosDegrees(angleDegrees);
+        double s = sinDegrees(angleDegrees);
+        double[] r = this.rotScratch();
+        r[0] = 1.0;
+        r[5] = c;
+        r[6] = 0.0 - s;
+        r[9] = s;
+        r[10] = c;
+        r[15] = 1.0;
+        this.postMul(r);
+    }
+
+    public void rotateY(double angleDegrees) {
+        double c = cosDegrees(angleDegrees);
+        double s = sinDegrees(angleDegrees);
+        double[] r = this.rotScratch();
+        r[0] = c;
+        r[2] = s;
+        r[5] = 1.0;
+        r[8] = 0.0 - s;
+        r[10] = c;
+        r[15] = 1.0;
+        this.postMul(r);
+    }
+
+    public void rotateZ(double angleDegrees) {
+        double c = cosDegrees(angleDegrees);
+        double s = sinDegrees(angleDegrees);
+        double[] r = this.rotScratch();
+        r[0] = c;
+        r[1] = 0.0 - s;
+        r[4] = s;
+        r[5] = c;
+        r[10] = 1.0;
+        r[15] = 1.0;
+        this.postMul(r);
+    }
+
+    public void scale(double xScale, double yScale, double zScale) {
+        for (int row = 0; row < 4; row++) {
+            this.m[row * 4] = this.m[row * 4] * xScale;
+            this.m[row * 4 + 1] = this.m[row * 4 + 1] * yScale;
+            this.m[row * 4 + 2] = this.m[row * 4 + 2] * zScale;
+        }
+    }
+
+    public Matrix4 multiply(Matrix4 other) {
+        Matrix4 out = new Matrix4();
+        out.copyFrom(this);
+        if (other != null) { out.postMul(other.m); }
+        return out;
+    }
+
+    public Vector3 transformPoint(Vector3 point) {
+        if (point == null) { return new Vector3(this.m[3], this.m[7], this.m[11]); }
+        double[] p = new double[3];
+        point.copyTo(p);
+        double x = this.m[0] * p[0] + this.m[1] * p[1] + this.m[2] * p[2] + this.m[3];
+        double y = this.m[4] * p[0] + this.m[5] * p[1] + this.m[6] * p[2] + this.m[7];
+        double z = this.m[8] * p[0] + this.m[9] * p[1] + this.m[10] * p[2] + this.m[11];
+        double w = this.m[12] * p[0] + this.m[13] * p[1] + this.m[14] * p[2] + this.m[15];
+        if (w != 0.0 && w != 1.0) {
+            x = x / w;
+            y = y / w;
+            z = z / w;
+        }
+        return new Vector3(x, y, z);
+    }
+
+    // Direction transform (no translation, no divide).
+    public Vector3 transformDirection(Vector3 direction) {
+        if (direction == null) { return new Vector3(0.0, 0.0, 0.0); }
+        double[] p = new double[3];
+        direction.copyTo(p);
+        return new Vector3(this.m[0] * p[0] + this.m[1] * p[1] + this.m[2] * p[2], this.m[4] * p[0] + this.m[5] * p[1] + this.m[6] * p[2], this.m[8] * p[0] + this.m[9] * p[1] + this.m[10] * p[2]);
+    }
+
+    // Inverse-rotate a direction (transpose of the upper 3x3), normalised:
+    // how the renderer moves the world light into a model's own space.
+    public void inverseRotateUnit(double x, double y, double z, double[] out) {
+        double ox = this.m[0] * x + this.m[4] * y + this.m[8] * z;
+        double oy = this.m[1] * x + this.m[5] * y + this.m[9] * z;
+        double oz = this.m[2] * x + this.m[6] * y + this.m[10] * z;
+        double len = squareRoot(ox * ox + oy * oy + oz * oz);
+        if (len < 0.0000001) { len = 1.0; }
+        out[0] = ox / len;
+        out[1] = oy / len;
+        out[2] = oz / len;
+    }
+
+    // Inverse of a rotation + uniform scale + translation applied to a point
+    // (the camera eye into a model's own space for lighting): R^T (p - t) / s.
+    public void inverseTransformPoint(double x, double y, double z, double[] out) {
+        double px = x - this.m[3];
+        double py = y - this.m[7];
+        double pz = z - this.m[11];
+        double s2 = this.m[0] * this.m[0] + this.m[4] * this.m[4] + this.m[8] * this.m[8];
+        if (s2 < 0.0000001) { s2 = 1.0; }
+        out[0] = (this.m[0] * px + this.m[4] * py + this.m[8] * pz) / s2;
+        out[1] = (this.m[1] * px + this.m[5] * py + this.m[9] * pz) / s2;
+        out[2] = (this.m[2] * px + this.m[6] * py + this.m[10] * pz) / s2;
+    }
+
+    // GLSL mat4 is column-major: slot k of `out` (from `slot`) carries
+    // floats 2k and 2k+1 of the column-major sequence.
+    public void packColumnMajor(int[] out, int slot) {
+        for (int col = 0; col < 4; col++) {
+            out[slot + col * 2] = floatBits(this.m[col]) | (floatBits(this.m[4 + col]) << 32);
+            out[slot + col * 2 + 1] = floatBits(this.m[8 + col]) | (floatBits(this.m[12 + col]) << 32);
+        }
+    }
+}
+
+// Vulkan clip space: y points down and depth runs 0..1, both folded in here
+// so consumer math never sees NDC (SPEC S7). fieldOfView is vertical.
+public Matrix4 perspective(double fieldOfViewDegrees, double aspectRatio, double nearPlane, double farPlane) {
+    Matrix4 p = new Matrix4();
+    perspectiveInto(p, fieldOfViewDegrees, aspectRatio, nearPlane, farPlane);
+    return p;
+}
+
+// perspective() into an existing matrix (no allocation).
+public void perspectiveInto(Matrix4 p, double fieldOfViewDegrees, double aspectRatio, double nearPlane, double farPlane) {
+    if (p == null) { return; }
+    p.loadIdentity();
+    double fov = glib3dClamp(fieldOfViewDegrees, 1.0, 179.0);
+    if (aspectRatio <= 0.0 || !glib3dFinite(aspectRatio)) { aspectRatio = 1.0; }
+    if (nearPlane <= 0.0) { nearPlane = 0.01; }
+    if (farPlane <= nearPlane) { farPlane = nearPlane + 1.0; }
+    double half = fov / 2.0;
+    double f = cosDegrees(half) / sinDegrees(half);
+    p.set(0, 0, f / aspectRatio);
+    p.set(1, 1, 0.0 - f);
+    p.set(2, 2, farPlane / (nearPlane - farPlane));
+    p.set(2, 3, nearPlane * farPlane / (nearPlane - farPlane));
+    p.set(3, 2, -1.0);
+    p.set(3, 3, 0.0);
+}
+
+// Right-handed view matrix: eye at `eye`, looking at `target`.
+public Matrix4 lookAt(Vector3 eye, Vector3 target, Vector3 up) {
+    Matrix4 v = new Matrix4();
+    if (eye == null || target == null) { return v; }
+    if (up == null) { up = new Vector3(0.0, 1.0, 0.0); }
+    double[] e = new double[3];
+    double[] t = new double[3];
+    double[] u = new double[3];
+    eye.copyTo(e);
+    target.copyTo(t);
+    up.copyTo(u);
+    glib3dLookAtInto(v, e[0], e[1], e[2], t[0] - e[0], t[1] - e[1], t[2] - e[2], u[0], u[1], u[2]);
+    return v;
+}
+
+// Shared by lookAt and Camera3D: eye + forward direction (need not be unit).
+void glib3dLookAtInto(Matrix4 v, double ex, double ey, double ez, double fx, double fy, double fz, double ux, double uy, double uz) {
+    double fl = squareRoot(fx * fx + fy * fy + fz * fz);
+    if (fl < 0.0000001) {
+        fz = -1.0;
+        fl = 1.0;
+    }
+    fx = fx / fl;
+    fy = fy / fl;
+    fz = fz / fl;
+    // s = f x up
+    double sx = fy * uz - fz * uy;
+    double sy = fz * ux - fx * uz;
+    double sz = fx * uy - fy * ux;
+    double sl = squareRoot(sx * sx + sy * sy + sz * sz);
+    if (sl < 0.0000001) {
+        // looking straight up/down: pick +x as the side axis
+        sx = 1.0;
+        sy = 0.0;
+        sz = 0.0;
+        sl = 1.0;
+    }
+    sx = sx / sl;
+    sy = sy / sl;
+    sz = sz / sl;
+    // u = s x f
+    double vx = sy * fz - sz * fy;
+    double vy = sz * fx - sx * fz;
+    double vz = sx * fy - sy * fx;
+    v.loadIdentity();
+    v.set(0, 0, sx);
+    v.set(0, 1, sy);
+    v.set(0, 2, sz);
+    v.set(0, 3, 0.0 - (sx * ex + sy * ey + sz * ez));
+    v.set(1, 0, vx);
+    v.set(1, 1, vy);
+    v.set(1, 2, vz);
+    v.set(1, 3, 0.0 - (vx * ex + vy * ey + vz * ez));
+    v.set(2, 0, 0.0 - fx);
+    v.set(2, 1, 0.0 - fy);
+    v.set(2, 2, 0.0 - fz);
+    v.set(2, 3, fx * ex + fy * ey + fz * ez);
+}

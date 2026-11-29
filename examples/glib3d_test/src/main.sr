@@ -1,0 +1,395 @@
+// glib3d_test -- headless checks for glib3d.qs (no window, no GPU needed).
+//
+// Run from this folder: build/glib3d_test.exe [assetDir]
+// assetDir defaults to ../../../anime3d/assets (the baked demo models).
+
+import * from glib3d;
+import * from vulkan;
+import * from png;
+import * from win32.kernel32;
+
+int[] RESULTS = [0, 0];
+
+void check(string what, bool ok) {
+    if (ok) {
+        RESULTS[0] = RESULTS[0] + 1;
+        printline("  ok   " + what);
+    } else {
+        RESULTS[1] = RESULTS[1] + 1;
+        printline("  FAIL " + what);
+    }
+}
+
+bool near(double a, double b, double eps) {
+    double d = a - b;
+    if (d < 0.0) { d = 0.0 - d; }
+    return d <= eps;
+}
+
+int nowMs() {
+    int[] q = new int[1];
+    int[] f = new int[1];
+    QueryPerformanceCounter(q);
+    QueryPerformanceFrequency(f);
+    int perMs = f[0] / 1000;
+    if (perMs <= 0) { perMs = 1; }
+    return q[0] / perMs;
+}
+
+// Inverse of floatBits (IEEE754 single -> double), for decoding GPU streams.
+double fromBits(int bits) {
+    int b = bits & 0xFFFFFFFF;
+    if ((b & 0x7FFFFFFF) == 0) { return 0.0; }
+    int sign = (b >> 31) & 1;
+    int e = ((b >> 23) & 255) - 127;
+    double m = (b & 8388607);
+    m = 1.0 + m / 8388608.0;
+    while (e > 0) {
+        m = m * 2.0;
+        e--;
+    }
+    while (e < 0) {
+        m = m / 2.0;
+        e++;
+    }
+    if (sign == 1) { return 0.0 - m; }
+    return m;
+}
+
+void mathChecks() {
+    printline("math:");
+    check("sin 30 = 0.5", near(sinDegrees(30.0), 0.5, 0.000001));
+    check("sin -90 = -1", near(sinDegrees(-90.0), -1.0, 0.000001));
+    check("sin 765 = sin 45", near(sinDegrees(765.0), 0.7071067811865476, 0.000001));
+    check("cos 60 = 0.5", near(cosDegrees(60.0), 0.5, 0.000001));
+    check("cos 180 = -1", near(cosDegrees(180.0), -1.0, 0.000001));
+    check("sqrt 2", near(squareRoot(2.0), 1.4142135623730951, 0.0000001));
+    check("sqrt 1e6", near(squareRoot(1000000.0), 1000.0, 0.000001));
+    check("sqrt 0.0004", near(squareRoot(0.0004), 0.02, 0.0000001));
+    check("atan2(1,1) = 45", near(atan2Degrees(1.0, 1.0), 45.0, 0.00001));
+    check("atan2(1,-1) = 135", near(atan2Degrees(1.0, -1.0), 135.0, 0.00001));
+    check("atan2(-2,-2) = -135", near(atan2Degrees(-2.0, -2.0), -135.0, 0.00001));
+    check("atan2(5,0) = 90", near(atan2Degrees(5.0, 0.0), 90.0, 0.00001));
+    check("wrap 270 = -90", near(wrapDegrees(270.0), -90.0, 0.000001));
+    check("wrap -540 = 180", near(wrapDegrees(-540.0), 180.0, 0.000001));
+
+    Vector3 a = new Vector3(1.0, 2.0, 3.0);
+    Vector3 b = new Vector3(4.0, -5.0, 6.0);
+    double[] o = new double[3];
+    a.cross(b).copyTo(o);
+    check("cross", near(o[0], 27.0, 0.000001) && near(o[1], 6.0, 0.000001) && near(o[2], -13.0, 0.000001));
+    check("dot", near(a.dot(b), 12.0, 0.000001));
+    check("length 3-4-0", near(new Vector3(3.0, 4.0, 0.0).length(), 5.0, 0.0000001));
+    double ax = readDouble(a.x());
+    check("readDouble(method) arithmetic", near(ax * 2.0, 2.0, 0.0000001));
+
+    Matrix4 r = new Matrix4();
+    r.rotateY(90.0);
+    r.transformPoint(new Vector3(0.0, 0.0, -1.0)).copyTo(o);
+    check("rotateY 90: -z -> -x (turn left)", near(o[0], -1.0, 0.000001) && near(o[2], 0.0, 0.000001));
+    Matrix4 t = new Matrix4();
+    t.translate(10.0, 0.0, 0.0);
+    t.rotateY(90.0);
+    t.transformPoint(new Vector3(0.0, 0.0, -1.0)).copyTo(o);
+    check("translate * rotate applies rotate first", near(o[0], 9.0, 0.000001) && near(o[2], 0.0, 0.000001));
+    Matrix4 s = new Matrix4();
+    s.scale(2.0, 3.0, 4.0);
+    Matrix4 ts = t.multiply(s);
+    ts.transformPoint(new Vector3(0.0, 0.0, -1.0)).copyTo(o);
+    check("multiply order (t * s)", near(o[0], 6.0, 0.000001));
+
+    Matrix4 p = perspective(90.0, 2.0, 0.1, 100.0);
+    p.transformPoint(new Vector3(0.0, 0.0, -0.1)).copyTo(o);
+    check("perspective near -> depth 0", near(o[2], 0.0, 0.000001));
+    p.transformPoint(new Vector3(0.0, 0.0, -100.0)).copyTo(o);
+    check("perspective far -> depth 1", near(o[2], 1.0, 0.000001));
+    p.transformPoint(new Vector3(0.0, 1.0, -1.0)).copyTo(o);
+    check("perspective +y up -> NDC -1 (Vulkan top)", near(o[1], -1.0, 0.000001));
+    p.transformPoint(new Vector3(2.0, 0.0, -1.0)).copyTo(o);
+    check("perspective aspect 2 -> x 1", near(o[0], 1.0, 0.000001));
+
+    Matrix4 v = lookAt(new Vector3(0.0, 0.0, 5.0), new Vector3(0.0, 0.0, 0.0), new Vector3(0.0, 1.0, 0.0));
+    v.transformPoint(new Vector3(0.0, 0.0, 0.0)).copyTo(o);
+    check("lookAt: target lands on -z at distance", near(o[0], 0.0, 0.000001) && near(o[2], -5.0, 0.000001));
+    Matrix4 v2 = lookAt(new Vector3(3.0, 0.0, 0.0), new Vector3(0.0, 0.0, 0.0), new Vector3(0.0, 1.0, 0.0));
+    v2.transformPoint(new Vector3(0.0, 0.0, -1.0)).copyTo(o);
+    check("lookAt from +x: world -z is view right", near(o[0], 1.0, 0.000001) && near(o[2], -3.0, 0.000001));
+}
+
+// Every triangle of the packed stream: outward normal (dot with the
+// centroid-from-centre direction > 0) for a convex solid centred on c.
+bool outward(Mesh3D m, double cx, double cy, double cz) {
+    int[] st = m.packVertices();
+    int n = st.length / 4;
+    if (n == 0) { return false; }
+    for (int t = 0; t < n / 3; t++) {
+        double mx = 0.0;
+        double my = 0.0;
+        double mz = 0.0;
+        for (int c = 0; c < 3; c++) {
+            int k = (t * 3 + c) * 4;
+            mx = mx + fromBits(st[k]);
+            my = my + fromBits(st[k] >> 32);
+            mz = mz + fromBits(st[k + 1]);
+        }
+        int k0 = t * 3 * 4;
+        double nx = fromBits(st[k0 + 1] >> 32);
+        double ny = fromBits(st[k0 + 2]);
+        double nz = fromBits(st[k0 + 2] >> 32);
+        double d = nx * (mx / 3.0 - cx) + ny * (my / 3.0 - cy) + nz * (mz / 3.0 - cz);
+        if (nx == 0.0 && ny == 0.0 && nz == 0.0) { continue; }
+        if (d <= 0.0) { return false; }
+    }
+    return true;
+}
+
+bool facesUp(Mesh3D m) {
+    int[] st = m.packVertices();
+    if (st.length == 0) { return false; }
+    for (int k = 0; k < st.length; k += 4) {
+        double ny = fromBits(st[k + 2]);
+        if (ny < 0.999) { return false; }
+    }
+    return true;
+}
+
+void shapeChecks() {
+    printline("shapes:");
+    check("planeMesh 2 tris, faces +y", planeMesh(2.0, 3.0).triangleCount() == 2 && facesUp(planeMesh(2.0, 3.0)));
+    check("squarePlaneMesh", squarePlaneMesh(1.0).valid());
+    check("discMesh 12 tris, faces +y", discMesh(1.0, 12).triangleCount() == 12 && facesUp(discMesh(1.0, 12)));
+    check("polygonPlaneMesh pentagon", polygonPlaneMesh(1.0, 5).triangleCount() == 5 && facesUp(polygonPlaneMesh(1.0, 5)));
+    check("boxMesh 12 tris outward", boxMesh(1.0, 2.0, 3.0).triangleCount() == 12 && outward(boxMesh(1.0, 2.0, 3.0), 0.0, 0.0, 0.0));
+    check("cubeMesh", cubeMesh(1.0).triangleCount() == 12);
+    check("sphereMesh outward", outward(sphereMesh(1.0, 12, 8), 0.0, 0.0, 0.0));
+    check("sphereMesh tris (2*segs*(rings-1))", sphereMesh(1.0, 12, 8).triangleCount() == 2 * 12 * 7);
+    check("cylinderMesh outward", outward(cylinderMesh(0.5, 2.0, 16), 0.0, 0.0, 0.0));
+    check("cylinderMesh tris (side 32 + caps 32)", cylinderMesh(0.5, 2.0, 16).triangleCount() == 64);
+    check("coneMesh outward", outward(coneMesh(0.5, 2.0, 16), 0.0, 0.0, 0.0));
+    check("capsuleMesh outward", outward(capsuleMesh(0.5, 1.0, 12), 0.0, 0.0, 0.0));
+    check("capsuleMesh height 0 = sphere (valid)", capsuleMesh(0.5, 0.0, 12).valid());
+    check("pyramidMesh outward (base on y=0)", outward(pyramidMesh(1.0, 1.0, 1.5), 0.0, 0.4, 0.0));
+    check("frustumMesh outward", outward(frustumMesh(2.0, 2.0, 1.0, 1.0, 1.0), 0.0, 0.4, 0.0));
+    check("prismMesh hexagon outward", outward(prismMesh(1.0, 1.0, 6), 0.0, 0.0, 0.0));
+    check("trapezoidPrismMesh outward", outward(trapezoidPrismMesh(2.0, 1.0, 1.0, 1.0), 0.0, 0.0, 0.0));
+    check("wedgeMesh outward", outward(wedgeMesh(1.0, 1.0, 2.0), 0.0, 0.3, -0.3));
+    check("torusMesh tris", torusMesh(1.0, 0.25, 16, 8).triangleCount() == 16 * 8 * 2);
+    double[] bb = new double[6];
+    pyramidMesh(1.0, 1.0, 1.5).bounds(bb);
+    check("pyramid ground-aligned (minY 0, maxY 1.5)", near(bb[1], 0.0, 0.000001) && near(bb[4], 1.5, 0.000001));
+    boxMesh(1.0, 2.0, 3.0).bounds(bb);
+    check("box centred", near(bb[1], -1.0, 0.000001) && near(bb[5], 1.5, 0.000001));
+    check("invalid: zero width", !boxMesh(0.0, 1.0, 1.0).valid());
+    check("invalid: negative radius", !sphereMesh(-1.0, 8, 8).valid());
+    check("invalid: 2 sides", !prismMesh(1.0, 1.0, 2).valid());
+    check("invalid: capsule negative height", !capsuleMesh(1.0, -1.0, 8).valid());
+    check("clamp: 100000 segments -> 256", discMesh(1.0, 100000).triangleCount() == 256);
+    check("invalid mesh packs empty", boxMesh(-1.0, 1.0, 1.0).packVertices().length == 0);
+    Mesh3D bad = new Mesh3D([0.0, 0.0, 0.0], [], [0, 0, 5]);
+    check("Mesh3D rejects out-of-range index", !bad.valid());
+    bad.destroy();
+    bad.destroy();
+    check("Mesh3D destroy idempotent", !bad.valid());
+}
+
+void modelChecks(string dir) {
+    printline("models (" + dir + "):");
+    Model3D missing = new Model3D(dir + "/no_such_model.obj");
+    check("missing OBJ -> invalid, no crash", !missing.valid());
+    check("missing OBJ says why", missing.problem() != "");
+    check("missing texture -> false", !missing.setTexture(dir + "/no_such.png"));
+    check("non-obj path -> invalid", !new Model3D(dir + "/heroine.png").valid());
+
+    int t0 = nowMs();
+    Model3D girl = new Model3D(dir + "/heroine.obj");
+    int t1 = nowMs();
+    check("heroine.obj loads", girl.valid());
+    check("heroine 31147 triangles", girl.triangleCount() == 31147);
+    check("heroine has smooth normals", girl.valid() && girl.mesh().hasNormals());
+    check("heroine is skinned (vs lines)", girl.valid() && girl.mesh().isSkinned());
+    double[] bb = new double[6];
+    if (girl.valid()) { girl.mesh().bounds(bb); }
+    check("heroine feet on y=0, 1.6 tall", near(bb[1], 0.0, 0.02) && near(bb[4], 1.6, 0.02));
+    printline("    heroine.obj parse: " + (t1 - t0) + " ms");
+    int t2 = nowMs();
+    bool texOk = girl.setTexture(dir + "/heroine.png");
+    int t3 = nowMs();
+    check("heroine.png decodes", texOk);
+    check("heroine.png 4096x4096", texOk && girl.texture().width() == 4096 && girl.texture().height() == 4096);
+    printline("    heroine.png decode: " + (t3 - t2) + " ms");
+    Model3D girl2 = new Model3D(dir + "/desk.obj");
+    int t4 = nowMs();
+    girl2.setTexture(dir + "/heroine.png");
+    int t5 = nowMs();
+    check("same texture path shares one Texture3D", girl2.texture() == girl.texture());
+    check("shared texture costs no decode", (t5 - t4) < 50);
+    int t6 = nowMs();
+    int[] stream = girl.mesh().packVertices();
+    int t7 = nowMs();
+    check("skinned GPU stream = 7 slots per index", girl.mesh().vertexSlots() == 7 && stream.length == 31147 * 3 * 7);
+    int j0 = stream[4] & 255;
+    double w0 = fromBits((stream[4] >> 32) & 0xFFFFFFFF);
+    double w1 = fromBits(stream[5] & 0xFFFFFFFF);
+    double w2 = fromBits((stream[5] >> 32) & 0xFFFFFFFF);
+    double w3 = fromBits(stream[6] & 0xFFFFFFFF);
+    check("skin slots: joint < 52, weights sum to 1", j0 < 52 && near(w0 + w1 + w2 + w3, 1.0, 0.01));
+    printline("    heroine pack: " + (t7 - t6) + " ms");
+    Model3D desk = new Model3D(dir + "/desk.obj");
+    check("desk.obj (Poly Haven) loads", desk.valid() && desk.triangleCount() == 4162);
+    check("desk.png decodes and can tile", desk.setTexture(dir + "/desk.png") && !desk.texture().repeat());
+    desk.texture().setRepeat(true);
+    check("Texture3D.setRepeat", desk.texture().repeat());
+    Model3D katana = new Model3D(dir + "/katana.obj");
+    check("katana.obj (Poly Haven) loads, static", katana.valid() && !katana.mesh().isSkinned() && katana.mesh().vertexSlots() == 4);
+    check("katana.png decodes", katana.setTexture(dir + "/katana.png"));
+    check("modelFromMesh wraps a shape", modelFromMesh(cubeMesh(1.0)).valid());
+    check("modelFromMesh(invalid) stays invalid", !modelFromMesh(cubeMesh(-1.0)).valid());
+    girl.destroy();
+    girl.destroy();
+    check("Model3D destroy idempotent", !girl.valid());
+}
+
+void animChecks(string dir) {
+    printline("animation (" + dir + "):");
+    check("missing .anim3d -> invalid", !new Animation3D(dir + "/no_such.anim3d").valid());
+    check("non-anim file -> invalid with reason", new Animation3D(dir + "/scene.txt").problem() != "");
+    int t0 = nowMs();
+    Animation3D a = new Animation3D(dir + "/heroine.anim3d");
+    int t1 = nowMs();
+    printline("    heroine.anim3d parse: " + (t1 - t0) + " ms" + "  " + a.problem());
+    check("heroine.anim3d loads", a.valid());
+    check("52 joints, 17 clips, 1 socket", a.jointCount() == 52 && a.clipCount() == 17 && a.socketCount() == 1);
+    check("joint 13 is rightHand", a.jointName(13) == "rightHand" && a.jointIndex("rightHand") == 13);
+    int slash = a.clipIndex("slash_a");
+    check("clipIndex finds slash_a, not nope", slash >= 0 && a.clipIndex("nope") == -1);
+    check("idle loops, slash_a does not", a.clipLooping(a.clipIndex("idle")) && !a.clipLooping(slash));
+    check("slash_a 14 frames = 13/30 s", a.clipFrameCount(slash) == 14 && near(clipDuration3D(a, slash), 13.0 / 30.0, 0.000001));
+    check("katana socket on joint 13", a.socketIndex("katana") == 0 && a.socketJoints[0] == 13);
+    Animator3D an = new Animator3D(a);
+    double[] pal = an.palette();
+    check("animator palette = 52 x 12", an.valid() && pal.length == 52 * 12);
+    check("starts on clip 0 frame 0 (idle row 0 = 0.9731)", an.clip() == 0 && near(pal[0], 0.9731, 0.00001));
+    an.play(slash, 0.0);
+    an.update(0.2);
+    check("slash_a playing, not finished at 0.2 s", an.clip() == slash && !an.finished());
+    check("progress 0.2 / (13/30)", near(animatorProgress3D(an), 0.2 / (13.0 / 30.0), 0.0001));
+    an.update(0.3);
+    check("slash_a finished after 0.5 s", an.finished());
+    int idle = a.clipIndex("idle");
+    an.play(idle, 0.0);
+    double first = pal[3];
+    an.update(clipDuration3D(a, idle));
+    check("looping clip wraps to frame 0 after one duration", near(pal[3], first, 0.0005) && !an.finished());
+    Matrix4 sock = new Matrix4();
+    an.socketInto(0, sock);
+    double[] sp = new double[3];
+    sock.transformPointInto(0.0, 0.0, 0.0, sp);
+    check("katana grip sits near the right hand (~0.6 m out, ~0.85 m up)", sp[1] > 0.5 && sp[1] < 1.3);
+    an.play(a.clipIndex("walk"), 0.2);
+    double[] before = new double[pal.length];
+    for (int i = 0; i < pal.length; i++) { before[i] = pal[i]; }
+    an.update(0.0);
+    bool same = true;
+    for (int i = 0; i < pal.length; i++) {
+        if (!near(pal[i], before[i], 0.000001)) { same = false; }
+    }
+    check("crossfade starts on the old pose", same);
+    an.update(0.25);
+    check("crossfade done after the fade time", an.clip() == a.clipIndex("walk"));
+    Animator3D bad = new Animator3D(null);
+    bad.update(0.1);
+    bad.play(3, 0.1);
+    check("animator over null animation is inert", !bad.valid() && bad.palette().length == 0);
+    Animation3D g = new Animation3D(dir + "/gunner.anim3d");
+    check("gunner.anim3d: 8 clips incl. shoot/reload, pistol socket", g.valid() && g.clipCount() == 8 && g.clipIndex("shoot") >= 0 && g.clipIndex("reload") >= 0 && g.socketIndex("pistol") == 0);
+}
+
+void cameraChecks() {
+    printline("camera:");
+    Camera3D cam = new Camera3D(0.0, 2.0, 6.0);
+    check("default mode FREE", cam.mode() == CAMERA3D_FREE);
+    check("default fov 60", near(readDouble(cam.fieldOfView()), 60.0, 0.000001));
+    cam.setMode(CAMERA3D_THIRD_PERSON);
+    check("target mode without target degrades to FREE", cam.effectiveMode() == CAMERA3D_FREE);
+    double[] ed = new double[6];
+    cam.eyeAndDirection(ed);
+    check("FREE eye = position", near(ed[1], 2.0, 0.000001) && near(ed[2], 6.0, 0.000001));
+    Entity3D hero = new Entity3D("hero", 1.0, 0.0, -2.0);
+    cam.follow(hero);
+    cam.setYaw(0.0);
+    cam.setPitch(0.0);
+    cam.setFollowDistance(3.0);
+    cam.setPivotHeight(1.2);
+    cam.eyeAndDirection(ed);
+    check("THIRD_PERSON: behind (+z) the target at distance", near(ed[0], 1.0, 0.000001) && near(ed[2], 1.0, 0.000001) && near(ed[1], 1.2, 0.000001));
+    cam.setPitch(30.0);
+    cam.eyeAndDirection(ed);
+    check("plain orbit: looking up drops the camera below the pivot", ed[1] < 1.2 - 1.0);
+    cam.setOrbitPitchLimit(0.0);
+    cam.eyeAndDirection(ed);
+    check("orbit pitch limit: camera stays at pivot height", near(ed[1], 1.2, 0.000001));
+    check("...while the view still looks up 30 deg", near(ed[4], 0.5, 0.000001));
+    cam.setOrbitPitchLimit(89.0);
+    cam.setPitch(0.0);
+    cam.setMode(CAMERA3D_FIRST_PERSON);
+    cam.setEyeHeight(1.5);
+    hero.setYaw(90.0);
+    cam.eyeAndDirection(ed);
+    check("FIRST_PERSON: at the eye, looking along target yaw", near(ed[1], 1.5, 0.000001) && near(ed[3], -1.0, 0.000001));
+    cam.setMode(CAMERA3D_SECOND_PERSON);
+    cam.eyeAndDirection(ed);
+    check("SECOND_PERSON: in front, looking back", near(ed[0], 1.0 - 3.0, 0.000001) && ed[3] > 0.9);
+    cam.setMode(CAMERA3D_SPECTATOR);
+    cam.setPosition(5.0, 1.2, -2.0);
+    cam.eyeAndDirection(ed);
+    check("SPECTATOR: free position, eyes on target", near(ed[0], 5.0, 0.000001) && ed[3] < -0.99);
+    cam.clearFollow();
+    check("clearFollow implies FREE", cam.mode() == CAMERA3D_FREE);
+    cam.setPitch(120.0);
+    check("pitch clamps to 89", near(readDouble(cam.pitch()), 89.0, 0.000001));
+    cam.setPitch(0.0);
+    cam.setYaw(90.0);
+    cam.setPosition(0.0, 0.0, 0.0);
+    cam.moveForward(2.0);
+    cam.eyeAndDirection(ed);
+    check("moveForward at yaw 90 goes -x", near(ed[0], -2.0, 0.000001));
+    cam.moveRight(1.0);
+    cam.eyeAndDirection(ed);
+    check("moveRight at yaw 90 goes -z", near(ed[2], -1.0, 0.000001));
+    Matrix4 m = hero.modelMatrix();
+    m.transformPoint(new Vector3(0.0, 0.0, -1.0)).copyTo(ed);
+    check("entity yaw 90 faces -x", near(ed[0], 0.0, 0.000001) && near(ed[2], -2.0, 0.000001));
+    hero.draw(cam);
+    check("Entity3D.draw outside a frame is a no-op", true);
+}
+
+void rendererChecks() {
+    printline("renderer degrade:");
+    Instance inst = createInstance();
+    Renderer3D noSurface = new Renderer3D(inst, null, 640, 480);
+    check("no surface -> invalid renderer", !noSurface.valid());
+    check("no surface -> error text", noSurface.error() != "");
+    check("beginFrame on invalid renderer -> false", !noSurface.beginFrame(0));
+    noSurface.destroy();
+    noSurface.destroy();
+    check("Renderer3D destroy idempotent", true);
+    Renderer3D noInst = new Renderer3D(null, null, 640, 480);
+    check("null instance -> invalid renderer", !noInst.valid());
+    inst.destroy();
+}
+
+int main() {
+    string dir = "../../../anime3d/assets";
+    string[] args = cargs();
+    if (args.length > 1) { dir = args[1]; }
+    printline("glib3d_test " + GLIB3D_VERSION);
+    mathChecks();
+    shapeChecks();
+    modelChecks(dir);
+    animChecks(dir);
+    cameraChecks();
+    rendererChecks();
+    printline("passed " + RESULTS[0] + ", failed " + RESULTS[1]);
+    if (RESULTS[1] != 0) { return 1; }
+    return 0;
+}

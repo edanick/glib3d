@@ -1,0 +1,25 @@
+{
+    name: "glib3d",
+    version: "0.1.0",
+    description: "Glib3D: 3D sibling of glib -- math, meshes, the 16 shape factories, OBJ models + PNG textures, entities, a five-mode camera and a depth-tested Vulkan renderer over vulkan.qs",
+    author: "Silver",
+    copyright: "Copyright 2026 Silver",
+    type: "quicksilver",
+    entry: "src/glib3d.sr",
+    sources: [
+        "src/glib3d.sr",
+        "src/math3d.sr",
+        "src/mesh.sr",
+        "src/shapes.sr",
+        "src/model.sr",
+        "src/anim.sr",
+        "src/entity.sr",
+        "src/camera3d.sr",
+        "src/renderer.sr"
+    ],
+    output: "build/glib3d.qs",
+    imports: ["../vulkan-silver/build/vulkan.qs", "../png-codec/build/png.qs"],
+    nativeModules: [
+        { module: "vulkan1", windows: "vulkan-1.dll", linux: "libvulkan.so.1" }
+    ]
+}
